@@ -5,6 +5,7 @@
 #include "rgw_xml.h"
 #include <gtest/gtest.h>
 #include <chrono>
+#include <optional>
 #include <string>
 
 using namespace std::chrono_literals;
@@ -28,11 +29,11 @@ static RGWObjectLock lock_days(int days, const char* mode = "GOVERNANCE")
       "</Days></DefaultRetention></Rule></ObjectLockConfiguration>");
 }
 
-static RGWObjectLock lock_years(int years)
+static RGWObjectLock lock_years(int years, const char* mode = "COMPLIANCE")
 {
-  return parse_lock("<ObjectLockConfiguration>"
+  return parse_lock(std::string("<ObjectLockConfiguration>"
       "<ObjectLockEnabled>Enabled</ObjectLockEnabled><Rule><DefaultRetention>"
-      "<Mode>COMPLIANCE</Mode><Years>" + std::to_string(years) +
+      "<Mode>") + mode + "</Mode><Years>" + std::to_string(years) +
       "</Years></DefaultRetention></Rule></ObjectLockConfiguration>");
 }
 
@@ -106,19 +107,20 @@ TEST(ObjlockBin, Years)
 
 TEST(ObjlockBin, LowerDefaultRetention)
 {
-  EXPECT_TRUE(bin::lowers_default_retention(lock_days(30), lock_days(1), now));
-  EXPECT_TRUE(bin::lowers_default_retention(lock_days(30), lock_days(29), now));
-  EXPECT_TRUE(bin::lowers_default_retention(lock_days(30), lock_no_rule(), now));
-  EXPECT_TRUE(bin::lowers_default_retention(lock_years(1), lock_days(300), now));
-  EXPECT_FALSE(bin::lowers_default_retention(lock_days(30), lock_days(30), now));
-  EXPECT_FALSE(bin::lowers_default_retention(lock_days(30), lock_days(31), now));
-  EXPECT_FALSE(bin::lowers_default_retention(lock_days(30), lock_years(1), now));
-  // the mode is not part of it: the bin lock is always COMPLIANCE
+  EXPECT_TRUE(bin::lowers_default_retention(lock_days(30), lock_days(1)));
+  EXPECT_TRUE(bin::lowers_default_retention(lock_days(30), lock_days(29)));
+  EXPECT_TRUE(bin::lowers_default_retention(lock_days(30), lock_no_rule()));
+  EXPECT_TRUE(bin::lowers_default_retention(lock_years(1), lock_days(300)));
+  EXPECT_FALSE(bin::lowers_default_retention(lock_days(30), lock_days(30)));
+  EXPECT_FALSE(bin::lowers_default_retention(lock_days(30), lock_days(31)));
+  EXPECT_FALSE(bin::lowers_default_retention(lock_days(30), lock_years(1)));
+  // the mode is not part of the period (lock_config_change_refused()
+  // refuses COMPLIANCE -> GOVERNANCE separately)
   EXPECT_FALSE(bin::lowers_default_retention(lock_days(30, "COMPLIANCE"),
-                                             lock_days(30, "GOVERNANCE"), now));
+                                             lock_days(30, "GOVERNANCE")));
   // no default yet: anything
-  EXPECT_FALSE(bin::lowers_default_retention(lock_no_rule(), lock_days(1), now));
-  EXPECT_FALSE(bin::lowers_default_retention(lock_no_rule(), lock_no_rule(), now));
+  EXPECT_FALSE(bin::lowers_default_retention(lock_no_rule(), lock_days(1)));
+  EXPECT_FALSE(bin::lowers_default_retention(lock_no_rule(), lock_no_rule()));
 }
 
 TEST(ObjlockBin, ClientRetentionCap)
@@ -133,4 +135,149 @@ TEST(ObjlockBin, ClientRetentionCap)
   // no default retention: unchanged behaviour
   EXPECT_TRUE(bin::retention_within_default(lock_no_rule(),
                                             now + std::chrono::days(3650), now, skew));
+}
+
+TEST(ObjlockBin, LowerDefaultRetentionHugeYears)
+{
+  // compared as periods: no real_time overflow with absurd Years
+  EXPECT_FALSE(bin::lowers_default_retention(lock_days(30), lock_years(2000000000)));
+  EXPECT_TRUE(bin::lowers_default_retention(lock_years(2000000000), lock_years(100)));
+  EXPECT_TRUE(bin::lowers_default_retention(lock_years(2000000000), lock_days(30)));
+}
+
+TEST(ObjlockBin, LockConfigClientRefusedOnceSet)
+{
+  // review 8071764549 #3: an owner key raising N to 100 years is a
+  // permanent lock bomb, since N can never be lowered again
+  const auto cur = lock_days(1, "COMPLIANCE");
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(cur, lock_years(100), false));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(cur, lock_days(2, "COMPLIANCE"), false));
+  // not even the same configuration again, nor a mode change
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(cur, lock_days(1, "COMPLIANCE"), false));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(lock_days(1, "GOVERNANCE"),
+                                                     lock_days(1, "COMPLIANCE"), false));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(cur, lock_days(1, "GOVERNANCE"), false));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(cur, lock_no_rule(), false));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(cur, lock_days(1), false));
+}
+
+TEST(ObjlockBin, LockConfigFirstRuleAllowed)
+{
+  // no default retention yet (object lock enabled without a rule, or a
+  // bucket getting object lock now): unchanged S3 behaviour
+  EXPECT_EQ(nullptr, bin::lock_config_change_refused(lock_no_rule(), lock_days(30), false));
+  EXPECT_EQ(nullptr, bin::lock_config_change_refused(lock_no_rule(), lock_days(30), true));
+  EXPECT_EQ(nullptr, bin::lock_config_change_refused(lock_no_rule(), lock_no_rule(), false));
+}
+
+TEST(ObjlockBin, LockConfigSystemMayOnlyRaise)
+{
+  const auto cur = lock_days(30, "COMPLIANCE");
+  EXPECT_EQ(nullptr, bin::lock_config_change_refused(cur, lock_days(31, "COMPLIANCE"), true));
+  EXPECT_EQ(nullptr, bin::lock_config_change_refused(cur, lock_years(1), true));
+  EXPECT_EQ(nullptr, bin::lock_config_change_refused(cur, lock_days(30, "COMPLIANCE"), true));
+  // owner 8068936644: nobody lowers it, NK's system user included
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(cur, lock_days(29, "COMPLIANCE"), true));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(lock_years(100), lock_days(1, "COMPLIANCE"), true));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(cur, lock_no_rule(), true));
+  // COMPLIANCE -> GOVERNANCE is a weakening, even with a longer period
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(cur, lock_days(60, "GOVERNANCE"), true));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(lock_years(1), lock_years(2, "GOVERNANCE"), true));
+  // GOVERNANCE -> COMPLIANCE is a strengthening
+  EXPECT_EQ(nullptr, bin::lock_config_change_refused(lock_days(30, "GOVERNANCE"),
+                                                     lock_days(30, "COMPLIANCE"), true));
+  EXPECT_EQ(nullptr, bin::lock_config_change_refused(lock_days(30, "GOVERNANCE"),
+                                                     lock_days(40, "GOVERNANCE"), true));
+}
+
+TEST(ObjlockBin, SameInstance)
+{
+  EXPECT_TRUE(bin::same_instance("", "null"));
+  EXPECT_TRUE(bin::same_instance("null", ""));
+  EXPECT_TRUE(bin::same_instance("abc", "abc"));
+  EXPECT_FALSE(bin::same_instance("abc", ""));
+  EXPECT_FALSE(bin::same_instance("null", "abc"));
+}
+
+TEST(ObjlockBin, AlreadyExtendedNullVersion)
+{
+  // review 8071764549 #1: "" used to mean "nothing extended", and the null
+  // version normalises to "" too, so the sweep skipped a displaced null
+  EXPECT_FALSE(bin::already_extended(std::nullopt, ""));
+  EXPECT_FALSE(bin::already_extended(std::nullopt, "null"));
+  EXPECT_FALSE(bin::already_extended(std::nullopt, "abc"));
+  EXPECT_TRUE(bin::already_extended(std::string(""), "null"));
+  EXPECT_TRUE(bin::already_extended(std::string("null"), ""));
+  EXPECT_FALSE(bin::already_extended(std::string("abc"), ""));
+  EXPECT_TRUE(bin::already_extended(std::string("abc"), "abc"));
+}
+
+TEST(ObjlockBin, HeadHoldsCurrent)
+{
+  bin::OlhView null_current{true, false, ""};
+  bin::OlhView null_current2{true, false, "null"};
+  bin::OlhView dm_current{true, true, "dm1"};
+  bin::OlhView null_dm{true, true, ""};
+  bin::OlhView other_current{true, false, "v2"};
+  bin::OlhView gone{false, false, ""};
+  // plain head, never versioned: the current (null) version
+  EXPECT_TRUE(bin::head_holds_current(true, false, true, nullptr));
+  EXPECT_TRUE(bin::head_holds_current(true, false, false, nullptr));
+  EXPECT_FALSE(bin::head_holds_current(false, false, true, nullptr));
+  // review #1: null version in the OLH head (suspended, then enabled)
+  EXPECT_TRUE(bin::head_holds_current(true, true, true, &null_current));
+  EXPECT_TRUE(bin::head_holds_current(true, true, true, &null_current2));
+  // OLH head without data: delete marker / pointer only
+  EXPECT_FALSE(bin::head_holds_current(true, true, false, &null_current));
+  EXPECT_FALSE(bin::head_holds_current(true, true, false, nullptr));
+  // null data in the head but a delete marker (or another version) on top
+  EXPECT_FALSE(bin::head_holds_current(true, true, true, &dm_current));
+  EXPECT_FALSE(bin::head_holds_current(true, true, true, &null_dm));
+  EXPECT_FALSE(bin::head_holds_current(true, true, true, &other_current));
+  EXPECT_FALSE(bin::head_holds_current(true, true, true, &gone));
+  // data without an OLH entry: treated as current (locks, never loses)
+  EXPECT_TRUE(bin::head_holds_current(true, true, true, nullptr));
+}
+
+TEST(ObjlockBin, VersionCurrencyNull)
+{
+  // review 8071764549 #2: the null version's bucket index entry, read by
+  // its plain key, is the version marker (no FLAG_VER) and looks current
+  bin::OlhView v2_current{true, false, "v2"};
+  auto c = bin::version_currency("", &v2_current, true, false);
+  EXPECT_FALSE(c.current);
+  EXPECT_FALSE(c.delete_marker);
+  bin::OlhView dm_current{true, true, "dm1"};
+  c = bin::version_currency("", &dm_current, true, false);
+  EXPECT_FALSE(c.current);
+  // the null version is current
+  bin::OlhView null_current{true, false, ""};
+  c = bin::version_currency("", &null_current, true, false);
+  EXPECT_TRUE(c.current);
+  EXPECT_FALSE(c.delete_marker);
+  bin::OlhView null_current2{true, false, "null"};
+  EXPECT_TRUE(bin::version_currency("", &null_current2, false, false).current);
+  // the current null version is a delete marker (suspended DELETE)
+  bin::OlhView null_dm{true, true, ""};
+  c = bin::version_currency("", &null_dm, true, false);
+  EXPECT_TRUE(c.current);
+  EXPECT_TRUE(c.delete_marker);
+  // no OLH entry: a plain, never versioned key; the entry decides
+  c = bin::version_currency("", nullptr, true, false);
+  EXPECT_TRUE(c.current);
+  EXPECT_FALSE(c.delete_marker);
+}
+
+TEST(ObjlockBin, VersionCurrencyInstances)
+{
+  bin::OlhView v2_current{true, false, "v2"};
+  EXPECT_TRUE(bin::version_currency("v2", &v2_current, false, false).current);
+  EXPECT_FALSE(bin::version_currency("v1", &v2_current, true, false).current);
+  bin::OlhView dm_current{true, true, "dm1"};
+  auto c = bin::version_currency("dm1", &dm_current, false, false);
+  EXPECT_TRUE(c.current);
+  EXPECT_TRUE(c.delete_marker);
+  EXPECT_FALSE(bin::version_currency("v2", &dm_current, true, false).current);
+  bin::OlhView gone{false, false, "v2"};
+  EXPECT_FALSE(bin::version_currency("v2", &gone, true, false).current);
 }

@@ -5,6 +5,7 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 #include "common/ceph_time.h"
 #include "common/iso_8601.h"
 #include "rgw_xml.h"
@@ -248,15 +249,63 @@ retention_when_noncurrent(const RGWObjectLock& lock,
                           ceph::real_time now, ceph::timespan slack);
 
 /* Would replacing the bucket's object lock configuration `cur` by `next`
- * lower or remove its default retention? */
+ * lower or remove its default retention? Compares the periods, not dates,
+ * so Days and Years compare the same at any time. */
 bool lowers_default_retention(const RGWObjectLock& cur,
-                              const RGWObjectLock& next,
-                              ceph::real_time now);
+                              const RGWObjectLock& next);
+
+/* Why replacing the bucket's object lock configuration `cur` by `next` is
+ * refused, or nullptr if it is allowed. Once the bucket has a default
+ * retention, nobody may lower or remove it or switch its mode from
+ * COMPLIANCE to GOVERNANCE, and only a system request (the operator) may
+ * change it at all: raise the period, or switch GOVERNANCE to COMPLIANCE.
+ * Otherwise an owner key could raise N to a hundred years, and as N can
+ * never be lowered again that lock bomb would be permanent. */
+const char* lock_config_change_refused(const RGWObjectLock& cur,
+                                       const RGWObjectLock& next,
+                                       bool system_request);
 
 /* May a client set a retention ending at `until`? Not later than
  * now + default retention (+ slack for client clock skew); anything goes
  * if the bucket has no default retention. */
 bool retention_within_default(const RGWObjectLock& lock, ceph::real_time until,
                               ceph::real_time now, ceph::timespan slack);
+
+/* Instances "" and "null" both name the null version. */
+bool same_instance(std::string_view a, std::string_view b);
+
+/* The version the bin extended before a link, if any (nullopt: none).
+ * An empty string is the null version, not "nothing extended". */
+bool already_extended(const std::optional<std::string>& extended,
+                      std::string_view instance);
+
+/* The bucket index OLH entry of a key, as far as the bin cares. */
+struct OlhView {
+  bool exists = false;        /* false once every version is gone */
+  bool delete_marker = false; /* the current version is a delete marker */
+  std::string instance;       /* the current version ("" = null) */
+};
+
+/* Does the head object of a key, as get_current_version_state() returns it,
+ * hold the current version? A plain head (never versioned) does; an OLH head
+ * holds data only for the null version (it has a manifest then), and that is
+ * current only if the OLH entry (`olh`, nullptr if there is none) says the
+ * current version is the null one and not a delete marker. */
+bool head_holds_current(bool exists, bool is_olh, bool has_manifest,
+                        const OlhView* olh);
+
+/* Is version `instance` the current one, and is it a delete marker? Decided
+ * from the OLH entry when there is one (`olh`). The bucket index instance
+ * entry of the null version is read by its plain key, which in a versioned
+ * key is the version marker; that has no FLAG_VER, so
+ * rgw_bucket_dir_entry::is_current() is true for it even when the null
+ * version is long noncurrent. `entry_current` / `entry_delete_marker` are
+ * used only for a key without an OLH entry (a plain, never versioned key). */
+struct Currency {
+  bool current = false;
+  bool delete_marker = false;
+};
+Currency version_currency(std::string_view instance, const OlhView* olh,
+                          bool entry_current, bool entry_delete_marker);
 
 } // namespace rgw::objlock_bin

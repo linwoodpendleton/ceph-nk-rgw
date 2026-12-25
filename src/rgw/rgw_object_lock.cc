@@ -3,6 +3,9 @@
 //
 #include "rgw_object_lock.h"
 
+#include <algorithm>
+#include <cstdint>
+
 using namespace std;
 
 void DefaultRetention::decode_xml(XMLObj *obj) {
@@ -162,9 +165,19 @@ retention_when_noncurrent(const RGWObjectLock& lock,
   return RGWObjectRetention("COMPLIANCE", until);
 }
 
+/* the default retention period in seconds; int64 holds any int Days or
+ * Years, where adding years(INT_MAX) to a real_time would overflow */
+static int64_t default_period_seconds(const RGWObjectLock& lock)
+{
+  if (int days = lock.get_days(); days > 0) {
+    return int64_t(days) * 86400;
+  }
+  return int64_t(std::max(lock.get_years(), 0)) *
+      std::chrono::duration_cast<std::chrono::seconds>(std::chrono::years(1)).count();
+}
+
 bool lowers_default_retention(const RGWObjectLock& cur,
-                              const RGWObjectLock& next,
-                              ceph::real_time now)
+                              const RGWObjectLock& next)
 {
   if (!cur.has_rule()) {
     return false;
@@ -172,7 +185,31 @@ bool lowers_default_retention(const RGWObjectLock& cur,
   if (!next.has_rule()) {
     return true;
   }
-  return next.get_lock_until_date(now) < cur.get_lock_until_date(now);
+  return default_period_seconds(next) < default_period_seconds(cur);
+}
+
+const char* lock_config_change_refused(const RGWObjectLock& cur,
+                                       const RGWObjectLock& next,
+                                       bool system_request)
+{
+  if (!cur.has_rule()) {
+    return nullptr; /* no default retention yet: setting one is allowed */
+  }
+  if (!next.has_rule()) {
+    return "the default retention of this bucket can't be removed";
+  }
+  if (lowers_default_retention(cur, next)) {
+    return "the default retention period of this bucket can't be lowered";
+  }
+  if (cur.get_mode() == "COMPLIANCE" && next.get_mode() != "COMPLIANCE") {
+    return "the default retention mode of this bucket can't be changed "
+        "from COMPLIANCE to GOVERNANCE";
+  }
+  if (!system_request) {
+    return "the default retention of this bucket can only be changed by "
+        "the operator";
+  }
+  return nullptr;
 }
 
 bool retention_within_default(const RGWObjectLock& lock, ceph::real_time until,
@@ -182,6 +219,52 @@ bool retention_within_default(const RGWObjectLock& lock, ceph::real_time until,
     return true;
   }
   return until <= lock.get_lock_until_date(now) + slack;
+}
+
+bool same_instance(std::string_view a, std::string_view b)
+{
+  auto norm = [](std::string_view i) {
+    return (i == "null") ? std::string_view() : i;
+  };
+  return norm(a) == norm(b);
+}
+
+bool already_extended(const std::optional<std::string>& extended,
+                      std::string_view instance)
+{
+  return extended && same_instance(*extended, instance);
+}
+
+bool head_holds_current(bool exists, bool is_olh, bool has_manifest,
+                        const OlhView* olh)
+{
+  if (!exists) {
+    return false;
+  }
+  if (!is_olh) {
+    return true; /* a plain head is the (null) current version */
+  }
+  if (!has_manifest) {
+    return false; /* an OLH head without data: a delete marker or a pointer */
+  }
+  if (!olh) {
+    return true; /* data and no OLH entry: keep it safe, treat as current */
+  }
+  return olh->exists && !olh->delete_marker && same_instance(olh->instance, "");
+}
+
+Currency version_currency(std::string_view instance, const OlhView* olh,
+                          bool entry_current, bool entry_delete_marker)
+{
+  Currency c;
+  if (olh) {
+    c.current = olh->exists && same_instance(olh->instance, instance);
+    c.delete_marker = c.current && olh->delete_marker;
+  } else {
+    c.current = entry_current;
+    c.delete_marker = entry_delete_marker;
+  }
+  return c;
 }
 
 } // namespace rgw::objlock_bin

@@ -1513,8 +1513,12 @@ int restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
                                   const rgw_obj& new_obj,
                                   std::optional<uint64_t> olh_epoch,
                                   bool* promotes,
-                                  std::string* extended_instance,
+                                  std::optional<std::string>* extended_instance,
                                   optional_yield y);
+  int objlock_bin_get_olh(const DoutPrefixProvider *dpp,
+                          const RGWBucketInfo& bucket_info, const rgw_obj& obj,
+                          std::optional<rgw::objlock_bin::OlhView>* view,
+                          optional_yield y);
   int objlock_bin_entry_below(const DoutPrefixProvider *dpp,
                               RGWBucketInfo& bucket_info, int shard_id,
                               const rgw_obj& obj,
@@ -1524,7 +1528,7 @@ int restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
                                RGWObjectCtx& obj_ctx,
                                RGWBucketInfo& bucket_info, int shard_id,
                                const rgw_obj& new_obj,
-                               const std::string& extended_instance,
+                               const std::optional<std::string>& extended_instance,
                                optional_yield y);
 
   void check_pending_olh_entries(const DoutPrefixProvider *dpp, std::map<std::string, bufferlist>& pending_entries, std::map<std::string, bufferlist> *rm_pending_entries);

@@ -4171,9 +4171,12 @@ static bool verify_object_lock_header_permission(const DoutPrefixProvider* dpp,
  * deleted or overwritten object stays recoverable for N days (see
  * RGWRados::objlock_bin_active()). These rules keep a client of such a
  * bucket from undoing that; system users (multisite, the operator's
- * management tooling) are exempt:
- * - the default retention can't be lowered or removed, otherwise a client
- *   would first set N to one day and then delete;
+ * management tooling) are exempt except where noted:
+ * - once the bucket has a default retention, a client can't change it at
+ *   all: lowering it would empty the bin (set N to one day, then delete),
+ *   raising it would be a lock bomb (N = 100 years, and N can't be lowered
+ *   again). Lowering, removing it or switching COMPLIANCE to GOVERNANCE is
+ *   refused for system users too; they may only raise it;
  * - a retention set by the client (x-amz-object-lock-* headers or
  *   PUT ?retention) can't end later than now + N, so nobody can fill the
  *   bucket with data that can't be deleted for years ("lock bomb");
@@ -4228,6 +4231,25 @@ static bool objlock_bin_lock_header_allowed(const DoutPrefixProvider* dpp,
     return true; /* rejected as invalid by get_params() */
   }
   return objlock_bin_retention_allowed(dpp, s, *until);
+}
+
+/* is replacing the object lock configuration of this bucket by `next`
+ * refused? (sets the error message) */
+static bool objlock_bin_lock_config_refused(const DoutPrefixProvider* dpp,
+                                            req_state* s,
+                                            const RGWObjectLock& next)
+{
+  if (!s->bucket || !s->bucket->get_info().obj_lock_enabled()) {
+    return false;
+  }
+  const char* why = rgw::objlock_bin::lock_config_change_refused(
+      s->bucket->get_info().obj_lock, next, s->system_request);
+  if (!why) {
+    return false;
+  }
+  s->err.message = why;
+  ldpp_dout(dpp, 4) << "ERROR: " << s->err.message << dendl;
+  return true;
 }
 
 /* may the client change the lifecycle configuration of this bucket? */
@@ -9370,18 +9392,15 @@ void RGWPutBucketObjectLock::execute(optional_yield y)
     op_ret = -ERR_INVALID_RETENTION_PERIOD;
     return;
   }
-  if (!s->system_request && objlock_bin_has_default(s)) {
-    /* object lock recycle bin: the default retention is the time a deleted
-     * or overwritten version stays recoverable; clients can raise it but
-     * not lower or remove it */
-    if (rgw::objlock_bin::lowers_default_retention(
-            s->bucket->get_info().obj_lock, obj_lock, ceph::real_clock::now())) {
-      s->err.message = "the default retention period of this bucket can't "
-          "be lowered or removed";
-      ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
-      op_ret = -EACCES;
-      return;
-    }
+  /* object lock recycle bin: the default retention is the time a deleted
+   * or overwritten version stays recoverable. Once set, nobody may lower or
+   * remove it or weaken its mode, and only system requests may raise it
+   * (rgw::objlock_bin::lock_config_change_refused()). Checked here, before
+   * forwarding to the master zone, and again against the bucket info the
+   * write below actually replaces. */
+  if (objlock_bin_lock_config_refused(this, s, obj_lock)) {
+    op_ret = -EACCES;
+    return;
   }
 
   op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
@@ -9401,6 +9420,8 @@ void RGWPutBucketObjectLock::execute(optional_yield y)
         return -ERR_INVALID_BUCKET_STATE;
       }
       s->bucket->get_info().flags |= BUCKET_OBJ_LOCK_ENABLED;
+    } else if (objlock_bin_lock_config_refused(this, s, obj_lock)) {
+      return -EACCES; /* the bucket info was reloaded after a race */
     }
 
     s->bucket->get_info().obj_lock = obj_lock;

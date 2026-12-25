@@ -3299,7 +3299,7 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   /* object lock recycle bin: lock the version this write is about to make
    * noncurrent before anything is written (see objlock_bin_protect_current) */
   bool bin_promotes = false;
-  std::string bin_extended;
+  std::optional<std::string> bin_extended;
   if (meta.olh_epoch && !obj.key.instance.empty() &&
       RGWRados::objlock_bin_active(target->get_bucket_info())) {
     r = store->objlock_bin_protect_current(rctx.dpp, target->get_ctx(),
@@ -6537,7 +6537,7 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
       /* object lock recycle bin: lock the version the delete marker is
        * about to hide (see objlock_bin_protect_current) */
       bool bin_promotes = false;
-      std::string bin_extended;
+      std::optional<std::string> bin_extended;
       if (RGWRados::objlock_bin_active(target->get_bucket_info())) {
         r = store->objlock_bin_protect_current(dpp, target->get_ctx(),
                                                target->get_bucket_info(),
@@ -6605,10 +6605,25 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
 
       /* object lock recycle bin: deleting the current version by versionId
        * locks it and is refused like any locked version; deleting the
-       * current delete marker first locks the version it uncovers */
-      if (RGWRados::objlock_bin_active(target->get_bucket_info()) && !force &&
-          dirent.is_current()) {
-        if (!dirent.is_delete_marker()) {
+       * current delete marker first locks the version it uncovers. Which
+       * version is current comes from the OLH entry: for the null version
+       * bi_get_instance() returns the version marker of the key, which
+       * looks current even when the null version is not
+       * (rgw::objlock_bin::version_currency()) */
+      rgw::objlock_bin::Currency bin_currency;
+      if (RGWRados::objlock_bin_active(target->get_bucket_info()) && !force) {
+        std::optional<rgw::objlock_bin::OlhView> olh;
+        r = store->objlock_bin_get_olh(dpp, target->get_bucket_info(), obj,
+                                       &olh, y);
+        if (r < 0) {
+          return r;
+        }
+        bin_currency = rgw::objlock_bin::version_currency(
+            obj.key.instance, olh ? &*olh : nullptr, dirent.is_current(),
+            dirent.is_delete_marker());
+      }
+      if (bin_currency.current) {
+        if (!bin_currency.delete_marker) {
           r = store->objlock_bin_extend(dpp, target->get_ctx(),
                                         target->get_bucket_info(), obj, y);
           if (r < 0) {
@@ -9628,15 +9643,6 @@ int RGWRados::set_olh(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx,
  */
 static constexpr auto objlock_bin_slack = std::chrono::seconds(60);
 
-static bool objlock_bin_same_instance(const std::string& a, const std::string& b)
-{
-  auto norm = [](const std::string& i) -> const std::string& {
-    static const std::string empty;
-    return (i == "null") ? empty : i;
-  };
-  return norm(a) == norm(b);
-}
-
 bool RGWRados::objlock_bin_active(const RGWBucketInfo& bucket_info)
 {
   return bucket_info.obj_lock_enabled() &&
@@ -9730,6 +9736,30 @@ int RGWRados::objlock_bin_extend(const DoutPrefixProvider *dpp,
   return r;
 }
 
+int RGWRados::objlock_bin_get_olh(const DoutPrefixProvider *dpp,
+                                  const RGWBucketInfo& bucket_info,
+                                  const rgw_obj& obj,
+                                  std::optional<rgw::objlock_bin::OlhView>* view,
+                                  optional_yield y)
+{
+  view->reset();
+  rgw_obj olh_obj = obj;
+  olh_obj.key.instance.clear();
+  rgw_bucket_olh_entry olh;
+  int r = bi_get_olh(dpp, bucket_info, olh_obj, &olh, y);
+  if (r == -ENOENT) {
+    return 0;
+  }
+  if (r < 0) {
+    return r;
+  }
+  view->emplace();
+  (*view)->exists = olh.exists;
+  (*view)->delete_marker = olh.delete_marker;
+  (*view)->instance = olh.key.instance;
+  return 0;
+}
+
 int RGWRados::objlock_bin_protect_current(const DoutPrefixProvider *dpp,
                                           RGWObjectCtx& obj_ctx,
                                           RGWBucketInfo& bucket_info,
@@ -9737,19 +9767,41 @@ int RGWRados::objlock_bin_protect_current(const DoutPrefixProvider *dpp,
                                           const rgw_obj& new_obj,
                                           std::optional<uint64_t> olh_epoch,
                                           bool* promotes,
-                                          std::string* extended_instance,
+                                          std::optional<std::string>* extended_instance,
                                           optional_yield y)
 {
   *promotes = false;
-  extended_instance->clear();
+  extended_instance->reset();
   if (!objlock_bin_active(bucket_info)) {
     return 0;
   }
-  /* no current version (none yet, or a delete marker) */
-  const bool have_current = current_state && current_state->exists &&
-                            !current_state->is_olh;
+  /* Is there a current version to protect? None yet, or a delete marker:
+   * no. The null version of a key that also has other versions (written
+   * while versioning was suspended, or converted from a plain object) lives
+   * in the OLH head object: is_olh is set, but the head has a manifest, and
+   * it is current only if the OLH entry says so (a delete marker on top of
+   * it leaves the head data in place). */
+  bool have_current = false;
+  if (current_state && current_state->exists) {
+    if (!current_state->is_olh) {
+      have_current = true;
+    } else {
+      const RGWObjStateManifest* sm = obj_ctx.get_state(current_state->obj);
+      const bool has_manifest = sm && sm->manifest.has_value();
+      std::optional<rgw::objlock_bin::OlhView> olh;
+      if (has_manifest) {
+        int r = objlock_bin_get_olh(dpp, bucket_info, current_state->obj,
+                                    &olh, y);
+        if (r < 0) {
+          return r;
+        }
+      }
+      have_current = rgw::objlock_bin::head_holds_current(
+          true, true, has_manifest, olh ? &*olh : nullptr);
+    }
+  }
   if (have_current &&
-      objlock_bin_same_instance(current_state->obj.key.instance,
+      rgw::objlock_bin::same_instance(current_state->obj.key.instance,
                                 new_obj.key.instance)) {
     return 0; /* rewrite of the current version (transition, restore, ...) */
   }
@@ -9777,6 +9829,7 @@ int RGWRados::objlock_bin_protect_current(const DoutPrefixProvider *dpp,
   if (r < 0) {
     return r;
   }
+  /* "" is the null version here, not "nothing extended" */
   *extended_instance = current.key.instance;
   return 0;
 }
@@ -9816,7 +9869,7 @@ int RGWRados::objlock_bin_entry_below(const DoutPrefixProvider *dpp,
       *below = e;
       return 0;
     }
-    if (objlock_bin_same_instance(e.key.instance, ikey.instance)) {
+    if (rgw::objlock_bin::same_instance(e.key.instance, ikey.instance)) {
       found = true;
     }
   }
@@ -9831,7 +9884,7 @@ void RGWRados::objlock_bin_sweep_below(const DoutPrefixProvider *dpp,
                                        RGWObjectCtx& obj_ctx,
                                        RGWBucketInfo& bucket_info,
                                        int shard_id, const rgw_obj& new_obj,
-                                       const std::string& extended_instance,
+                                       const std::optional<std::string>& extended_instance,
                                        optional_yield y)
 {
   if (!objlock_bin_active(bucket_info)) {
@@ -9846,7 +9899,7 @@ void RGWRados::objlock_bin_sweep_below(const DoutPrefixProvider *dpp,
     return;
   }
   if (!below || below->is_delete_marker() ||
-      objlock_bin_same_instance(below->key.instance, extended_instance)) {
+      rgw::objlock_bin::already_extended(extended_instance, below->key.instance)) {
     return;
   }
   rgw_obj displaced(bucket_info.bucket, rgw_obj_key(below->key));
