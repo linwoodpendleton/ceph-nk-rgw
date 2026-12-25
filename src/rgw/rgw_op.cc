@@ -4126,6 +4126,44 @@ int RGWPutObj::init_processing(optional_yield y) {
   return RGWOp::init_processing(y);
 }
 
+/*
+ * Object Lock headers on a request that creates an object version
+ * (PutObject, CopyObject, CreateMultipartUpload) set the same retention /
+ * legal hold that the ?retention and ?legal-hold subresources set, so they
+ * need the same permissions, as on AWS: s3:PutObjectRetention for
+ * x-amz-object-lock-mode / x-amz-object-lock-retain-until-date and
+ * s3:PutObjectLegalHold for x-amz-object-lock-legal-hold. Without this a
+ * bucket policy that denies those actions is bypassed by sending the lock
+ * at upload time. A new version has no retention yet, so there is nothing
+ * for x-amz-bypass-governance-retention to override here.
+ * The ACL fallback of both actions is RGW_PERM_WRITE, the same as
+ * s3:PutObject, so requests without an explicit policy decision behave as
+ * before.
+ */
+static bool verify_object_lock_header_permission(const DoutPrefixProvider* dpp,
+                                                 req_state* s)
+{
+  const RGWEnv* env = s->info.env;
+  if (env->exists("HTTP_X_AMZ_OBJECT_LOCK_MODE") ||
+      env->exists("HTTP_X_AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE")) {
+    if (!verify_bucket_permission(dpp, s, ARN(s->object->get_obj()),
+                                  rgw::IAM::s3PutObjectRetention)) {
+      ldpp_dout(dpp, 10) << "object lock retention headers need "
+          "s3:PutObjectRetention" << dendl;
+      return false;
+    }
+  }
+  if (env->exists("HTTP_X_AMZ_OBJECT_LOCK_LEGAL_HOLD")) {
+    if (!verify_bucket_permission(dpp, s, ARN(s->object->get_obj()),
+                                  rgw::IAM::s3PutObjectLegalHold)) {
+      ldpp_dout(dpp, 10) << "object lock legal hold header needs "
+          "s3:PutObjectLegalHold" << dendl;
+      return false;
+    }
+  }
+  return true;
+}
+
 int RGWPutObj::verify_permission(optional_yield y)
 {
   if (! copy_source.empty()) {
@@ -4187,6 +4225,10 @@ int RGWPutObj::verify_permission(optional_yield y)
   auto [has_s3_existing_tag, has_s3_resource_tag] = rgw_check_policy_condition(this, s, false);
   if (has_s3_resource_tag)
     rgw_iam_add_buckettags(this, s);
+
+  if (!verify_object_lock_header_permission(this, s)) {
+    return -EACCES;
+  }
 
   if (!verify_bucket_permission(this, s, ARN(s->object->get_obj()),
                                 rgw::IAM::s3PutObject)) {
@@ -6050,6 +6092,10 @@ int RGWCopyObj::verify_permission(optional_yield y)
     rgw_add_to_iam_environment(s->env, "s3:x-amz-metadata-directive",
                                *md_directive);
 
+  if (!verify_object_lock_header_permission(this, s)) {
+    return -EACCES;
+  }
+
   if (!verify_bucket_permission(this, s, ARN(s->object->get_obj()),
                                 rgw::IAM::s3PutObject)) {
     return -EACCES;
@@ -6946,6 +6992,10 @@ int RGWInitMultipart::verify_permission(optional_yield y)
 
   // add server-side encryption headers
   rgw_iam_add_crypt_attrs(s->env, s->info.crypt_attribute_map);
+
+  if (!verify_object_lock_header_permission(this, s)) {
+    return -EACCES;
+  }
 
   if (!verify_bucket_permission(this, s, ARN(s->object->get_obj()),
                                 rgw::IAM::s3PutObject)) {
