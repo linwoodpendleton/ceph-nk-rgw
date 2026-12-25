@@ -4,6 +4,7 @@
 #include "rgw_object_lock.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <limits>
 
@@ -239,6 +240,9 @@ const char* lock_config_change_refused(const RGWObjectLock& cur,
                                        const RGWObjectLock& next,
                                        bool system_request)
 {
+  if (!system_request) {
+    return "the object lock configuration can only be set by the operator";
+  }
   if (default_retention_too_long(next)) {
     return "the default retention period can be at most 36500 days or "
         "100 years";
@@ -256,10 +260,6 @@ const char* lock_config_change_refused(const RGWObjectLock& cur,
     return "the default retention mode of this bucket can't be changed "
         "from COMPLIANCE to GOVERNANCE";
   }
-  if (!system_request) {
-    return "the default retention of this bucket can only be changed by "
-        "the operator";
-  }
   return nullptr;
 }
 
@@ -270,6 +270,48 @@ bool retention_within_default(const RGWObjectLock& lock, ceph::real_time until,
     return true;
   }
   return until <= add_saturated(default_until(lock, now), slack);
+}
+
+const char* client_retention_refused(bool lock_enabled,
+                                     const RGWObjectLock& lock,
+                                     bool system_request,
+                                     ceph::real_time until,
+                                     ceph::real_time now,
+                                     ceph::timespan slack)
+{
+  if (system_request || !lock_enabled) {
+    return nullptr;
+  }
+  if (!lock.has_rule()) {
+    return "this object lock bucket has no default retention yet; only the "
+        "operator can set a retention in it";
+  }
+  if (!retention_within_default(lock, until, now, slack)) {
+    return "retain-until date is later than the bucket's default retention "
+        "period allows";
+  }
+  return nullptr;
+}
+
+const char* create_lock_bucket_refused(bool obj_lock_enabled,
+                                       bool system_request)
+{
+  if (obj_lock_enabled && !system_request) {
+    return "object lock buckets can only be created by the operator";
+  }
+  return nullptr;
+}
+
+static std::atomic<bool> admin_tool_flag{false};
+
+void set_admin_tool()
+{
+  admin_tool_flag.store(true);
+}
+
+bool admin_tool()
+{
+  return admin_tool_flag.load();
 }
 
 bool same_instance(std::string_view a, std::string_view b)

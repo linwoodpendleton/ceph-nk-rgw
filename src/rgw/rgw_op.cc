@@ -3689,6 +3689,17 @@ void RGWCreateBucket::execute(optional_yield y)
   if (op_ret < 0)
     return;
 
+  /* object lock recycle bin: only the operator creates object lock buckets
+   * (rgw::objlock_bin::create_lock_bucket_refused()); checked here and not
+   * in verify_permission(), where a failure is overridden for --admin users */
+  if (const char* why = rgw::objlock_bin::create_lock_bucket_refused(
+          createparams.obj_lock_enabled, s->system_request); why) {
+    s->err.message = why;
+    ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
+    op_ret = -EACCES;
+    return;
+  }
+
   const rgw::SiteConfig& site = *s->penv.site;
   const std::optional<RGWPeriod>& period = site.get_period();
   const RGWZoneGroup& my_zonegroup = site.get_zonegroup();
@@ -4172,15 +4183,20 @@ static bool verify_object_lock_header_permission(const DoutPrefixProvider* dpp,
  * RGWRados::objlock_bin_active()). These rules keep a client of such a
  * bucket from undoing that; system users (multisite, the operator's
  * management tooling) are exempt except where noted:
- * - once the bucket has a default retention, a client can't change it at
- *   all: lowering it would empty the bin (set N to one day, then delete),
- *   raising it would be a lock bomb (N = 100 years, and N can't be lowered
- *   again). Lowering, removing it or switching COMPLIANCE to GOVERNANCE is
- *   refused for system users too; they may only raise it;
- * - a retention set by the client (x-amz-object-lock-* headers or
- *   PUT ?retention) can't end later than now + N, so nobody can fill the
- *   bucket with data that can't be deleted for years ("lock bomb");
- *   retention up to N, as backup software sets it, is unaffected;
+ * - only system users create object lock buckets or set an object lock
+ *   configuration at all (the first rule, turning object lock on for an
+ *   existing versioned bucket, any later change): lowering N would empty
+ *   the bin (set N to one day, then delete), a long N is a lock bomb
+ *   (N = 100 years, and N can't be lowered again). Lowering, removing it or
+ *   switching COMPLIANCE to GOVERNANCE is refused for system users too;
+ *   they may only raise it;
+ * - a retention set by the client (x-amz-object-lock-* headers on PUT,
+ *   COPY or CreateMultipartUpload, PUT ?retention, completing an upload
+ *   created with such headers) can't end later than now + N, so nobody can
+ *   fill the bucket with data that can't be deleted for years ("lock
+ *   bomb"); retention up to N, as backup software sets it, is unaffected.
+ *   In an object lock bucket without a default retention a client can't
+ *   set any retention (rgw::objlock_bin::client_retention_refused());
  * - the lifecycle configuration can't be set or deleted by clients in any
  *   object lock bucket: a rule that expires current versions moves files to
  *   the bin without anyone deleting them, and a rule can't be compared as
@@ -4194,30 +4210,22 @@ static bool verify_object_lock_header_permission(const DoutPrefixProvider* dpp,
  */
 static constexpr auto objlock_bin_retention_slack = std::chrono::minutes(15);
 
-static bool objlock_bin_has_default(const req_state* s)
-{
-  if (!s->bucket) {
-    return false;
-  }
-  const RGWBucketInfo& info = s->bucket->get_info();
-  return info.obj_lock_enabled() && info.obj_lock.has_rule();
-}
-
 /* is a client supplied retain-until date allowed in this bucket? */
 static bool objlock_bin_retention_allowed(const DoutPrefixProvider* dpp,
                                           req_state* s,
                                           const ceph::real_time& until)
 {
-  if (s->system_request || !objlock_bin_has_default(s)) {
+  if (!s->bucket) {
     return true;
   }
-  if (rgw::objlock_bin::retention_within_default(s->bucket->get_info().obj_lock,
-                                                 until, ceph::real_clock::now(),
-                                                 objlock_bin_retention_slack)) {
+  const RGWBucketInfo& info = s->bucket->get_info();
+  const char* why = rgw::objlock_bin::client_retention_refused(
+      info.obj_lock_enabled(), info.obj_lock, s->system_request, until,
+      ceph::real_clock::now(), objlock_bin_retention_slack);
+  if (!why) {
     return true;
   }
-  s->err.message = "retain-until date is later than the bucket's default "
-      "retention period allows";
+  s->err.message = why;
   ldpp_dout(dpp, 4) << "ERROR: " << s->err.message << dendl;
   return false;
 }
@@ -4243,7 +4251,7 @@ static bool objlock_bin_lock_config_refused(const DoutPrefixProvider* dpp,
                                             req_state* s,
                                             const RGWObjectLock& next)
 {
-  if (!s->bucket || !s->bucket->get_info().obj_lock_enabled()) {
+  if (!s->bucket) {
     return false;
   }
   const char* why = rgw::objlock_bin::lock_config_change_refused(
@@ -7405,6 +7413,7 @@ void RGWCompleteMultipart::execute(optional_yield y)
 
   rgw_placement_rule* dest_placement;
   op_ret = upload->get_info(this, s->yield, &dest_placement);
+  const int info_ret = op_ret;
   if (op_ret < 0) {
     /* XXX this fails consistently when !checksum */
     ldpp_dout(this, 0) <<
@@ -7451,6 +7460,25 @@ void RGWCompleteMultipart::execute(optional_yield y)
     ldpp_dout(this, 0) << "ERROR: failed to get obj attrs, obj=" << meta_obj
 		     << " ret=" << op_ret << dendl;
     return;
+  }
+  /* object lock recycle bin: the retention an upload was created with
+   * (decoded by get_info() above, the same value complete() writes) is
+   * checked again against the bucket as it is now. An upload created before
+   * the bucket had a default retention (or before this check existed) may
+   * carry any date. Refused rather than clamped: the client asked for that
+   * date, and it can abort the upload (its parts carry no lock). If
+   * get_info() failed, the retention is unknown: refused as well. */
+  if (s->bucket->get_info().obj_lock_enabled() && !s->system_request) {
+    if (info_ret < 0) {
+      op_ret = info_ret;
+      return;
+    }
+    if (upload->obj_retention &&
+        !objlock_bin_retention_allowed(
+            this, s, upload->obj_retention->get_retain_until_date())) {
+      op_ret = -EACCES;
+      return;
+    }
   }
   s->trace->SetAttribute(tracing::rgw::UPLOAD_ID, upload_id);
   jspan_context trace_ctx(false, false);
@@ -9374,6 +9402,18 @@ int RGWPutBucketObjectLock::verify_permission(optional_yield y)
 
 void RGWPutBucketObjectLock::execute(optional_yield y)
 {
+  /* object lock recycle bin: only the operator (system requests) sets an
+   * object lock configuration, the first rule and turning object lock on
+   * for an existing bucket included (see objlock_bin_lock_config_refused()
+   * below). Refused before anything else, in execute() and not in
+   * verify_permission(), where a failure is overridden for --admin users. */
+  if (!s->system_request) {
+    s->err.message = "the object lock configuration can only be set by the "
+        "operator";
+    ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
+    op_ret = -EACCES;
+    return;
+  }
   if (!s->bucket->get_info().versioning_enabled()) {
     s->err.message = "Object lock cannot be enabled unless the "
         "bucket has versioning enabled";
@@ -9422,11 +9462,11 @@ void RGWPutBucketObjectLock::execute(optional_yield y)
     return;
   }
   /* object lock recycle bin: the default retention is the time a deleted
-   * or overwritten version stays recoverable. Once set, nobody may lower or
-   * remove it or weaken its mode, and only system requests may raise it
-   * (rgw::objlock_bin::lock_config_change_refused()). Checked here, before
-   * forwarding to the master zone, and again against the bucket info the
-   * write below actually replaces. */
+   * or overwritten version stays recoverable. Only system requests set it;
+   * once set, nobody may lower or remove it or weaken its mode, system
+   * requests may raise it (rgw::objlock_bin::lock_config_change_refused()).
+   * Checked here, before forwarding to the master zone, and again against
+   * the bucket info the write below actually replaces. */
   if (objlock_bin_lock_config_refused(this, s, obj_lock)) {
     op_ret = -EACCES;
     return;
@@ -9440,6 +9480,9 @@ void RGWPutBucketObjectLock::execute(optional_yield y)
   }
 
   op_ret = retry_raced_bucket_write(this, s->bucket.get(), [this, y] {
+    if (objlock_bin_lock_config_refused(this, s, obj_lock)) {
+      return -EACCES; /* the bucket info was reloaded after a race */
+    }
     if (!s->bucket->get_info().obj_lock_enabled()) {
       // automatically enable object lock if the bucket is versioning-enabled
       if (!s->bucket->get_info().versioning_enabled()) {
@@ -9449,8 +9492,6 @@ void RGWPutBucketObjectLock::execute(optional_yield y)
         return -ERR_INVALID_BUCKET_STATE;
       }
       s->bucket->get_info().flags |= BUCKET_OBJ_LOCK_ENABLED;
-    } else if (objlock_bin_lock_config_refused(this, s, obj_lock)) {
-      return -EACCES; /* the bucket info was reloaded after a race */
     }
 
     s->bucket->get_info().obj_lock = obj_lock;

@@ -205,6 +205,9 @@ extern int rgw_remove_object(const DoutPrefixProvider* dpp,
 			     rgw_obj_key& key,
 			     optional_yield y,
 			     const bool force = false);
+/* in radosgw-admin (rgw::objlock_bin::admin_tool()) rgw_remove_object()
+ * also deletes versions the object lock recycle bin protects, as upstream
+ * Ceph's radosgw-admin does; in the radosgw daemon it never does */
 
 extern int rgw_object_get_attr(rgw::sal::Driver* driver, rgw::sal::Object* obj,
 			       const char* attr_name, bufferlist& out_bl,

@@ -3784,6 +3784,7 @@ int RadosObject::RadosDeleteOp::delete_obj(const DoutPrefixProvider* dpp, option
   if (params.objv_tracker) {
       parent_op.params.check_objv = params.objv_tracker->version_for_check();
   }
+  parent_op.params.objlock_bin_bypass = flags & FLAG_BYPASS_OBJLOCK_BIN;
 
   int ret = parent_op.delete_obj(y, dpp, flags & FLAG_LOG_OP, flags & FLAG_FORCE_OP, flags & FLAG_SKIP_UPDATE_OLH);
   if (ret < 0) {
@@ -3814,6 +3815,7 @@ int RadosObject::delete_object(const DoutPrefixProvider* dpp,
   if (objv) {
       del_op.params.check_objv = objv->version_for_check();
   }
+  del_op.params.objlock_bin_bypass = flags & FLAG_BYPASS_OBJLOCK_BIN;
 
   // convert flags to bool params
   return del_op.delete_obj(y, dpp, flags & FLAG_LOG_OP, flags & FLAG_FORCE_OP, flags & FLAG_SKIP_UPDATE_OLH);
@@ -4607,6 +4609,13 @@ int RadosMultipartUpload::get_info(const DoutPrefixProvider *dpp, optional_yield
   cksum_flags = upload_info.cksum_flags;
   placement = upload_info.dest_placement;
   upload_information = upload_info;
+  /* the retention complete() will give the object, for the object lock
+   * check in RGWCompleteMultipart::execute() */
+  if (upload_info.obj_retention_exist) {
+    obj_retention = upload_info.obj_retention;
+  } else {
+    obj_retention.reset();
+  }
   *rule = &placement;
 
   return 0;

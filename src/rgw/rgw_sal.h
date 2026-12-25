@@ -165,6 +165,9 @@ static constexpr uint32_t FLAG_PREVENT_VERSIONING = 0x0002;
 // delete object where head object is missing)
 static constexpr uint32_t FLAG_FORCE_OP = 0x0004;
 static constexpr uint32_t FLAG_SKIP_UPDATE_OLH = 0x0008;
+// object lock recycle bin: don't refuse deleting a version the bin
+// protects (radosgw-admin only, see rgw::objlock_bin::admin_tool())
+static constexpr uint32_t FLAG_BYPASS_OBJLOCK_BIN = 0x0010;
 
 enum class RGWRestoreStatus : uint8_t {
   None  = 0,

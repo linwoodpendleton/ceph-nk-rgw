@@ -133,7 +133,8 @@ TEST(ObjlockBin, ClientRetentionCap)
   EXPECT_TRUE(bin::retention_within_default(l, now + std::chrono::days(30) + 10min, now, skew));
   EXPECT_FALSE(bin::retention_within_default(l, now + std::chrono::days(30) + 16min, now, skew));
   EXPECT_FALSE(bin::retention_within_default(l, now + std::chrono::days(3650), now, skew));
-  // no default retention: unchanged behaviour
+  // no default retention: no cap here (client_retention_refused() refuses
+  // clients in such a bucket)
   EXPECT_TRUE(bin::retention_within_default(lock_no_rule(),
                                             now + std::chrono::days(3650), now, skew));
 }
@@ -162,13 +163,69 @@ TEST(ObjlockBin, LockConfigClientRefusedOnceSet)
   EXPECT_NE(nullptr, bin::lock_config_change_refused(cur, lock_days(1), false));
 }
 
-TEST(ObjlockBin, LockConfigFirstRuleAllowed)
+TEST(ObjlockBin, LockConfigFirstRuleOperatorOnly)
 {
-  // no default retention yet (object lock enabled without a rule, or a
-  // bucket getting object lock now): unchanged S3 behaviour
-  EXPECT_EQ(nullptr, bin::lock_config_change_refused(lock_no_rule(), lock_days(30), false));
+  // review 8076754919 #1: an owner key setting the first rule to 100 years
+  // (or turning object lock on for its versioned bucket with Years=100) is
+  // the same permanent lock bomb as raising it later
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(lock_no_rule(), lock_days(30), false));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(lock_no_rule(), lock_days(36500), false));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(lock_no_rule(), lock_years(100), false));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(lock_no_rule(), lock_days(1), false));
+  // not even enabling object lock without a rule
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(lock_no_rule(), lock_no_rule(), false));
+  // the operator sets the first rule (up to the limits)
   EXPECT_EQ(nullptr, bin::lock_config_change_refused(lock_no_rule(), lock_days(30), true));
-  EXPECT_EQ(nullptr, bin::lock_config_change_refused(lock_no_rule(), lock_no_rule(), false));
+  EXPECT_EQ(nullptr, bin::lock_config_change_refused(lock_no_rule(), lock_days(36500), true));
+  EXPECT_EQ(nullptr, bin::lock_config_change_refused(lock_no_rule(), lock_years(100), true));
+  EXPECT_EQ(nullptr, bin::lock_config_change_refused(lock_no_rule(), lock_no_rule(), true));
+}
+
+TEST(ObjlockBin, ClientRetentionRefused)
+{
+  constexpr ceph::timespan skew = 15min;
+  const auto l = lock_days(30, "COMPLIANCE");
+  // within N (+ skew): allowed, as backup software sets it
+  EXPECT_EQ(nullptr, bin::client_retention_refused(true, l, false, now + 1h, now, skew));
+  EXPECT_EQ(nullptr, bin::client_retention_refused(true, l, false,
+      now + std::chrono::days(30) + 10min, now, skew));
+  // beyond N: refused
+  EXPECT_NE(nullptr, bin::client_retention_refused(true, l, false,
+      now + std::chrono::days(30) + 16min, now, skew));
+  EXPECT_NE(nullptr, bin::client_retention_refused(true, l, false,
+      now + std::chrono::days(365 * 200), now, skew));
+  // review 8076754919 #1: a lock bucket without a default rule has no N to
+  // cap by, so a client can't set any retention there (+200 years headers,
+  // ?retention, multipart created before the rule)
+  EXPECT_NE(nullptr, bin::client_retention_refused(true, lock_no_rule(), false,
+      now + 1h, now, skew));
+  EXPECT_NE(nullptr, bin::client_retention_refused(true, lock_no_rule(), false,
+      now + std::chrono::days(365 * 200), now, skew));
+  // the operator: anything
+  EXPECT_EQ(nullptr, bin::client_retention_refused(true, lock_no_rule(), true,
+      now + std::chrono::days(365 * 200), now, skew));
+  EXPECT_EQ(nullptr, bin::client_retention_refused(true, l, true,
+      now + std::chrono::days(365 * 200), now, skew));
+  // buckets without object lock: S3 refuses lock headers there itself
+  EXPECT_EQ(nullptr, bin::client_retention_refused(false, lock_no_rule(), false,
+      now + std::chrono::days(365 * 200), now, skew));
+}
+
+TEST(ObjlockBin, CreateLockBucketOperatorOnly)
+{
+  EXPECT_NE(nullptr, bin::create_lock_bucket_refused(true, false));
+  EXPECT_EQ(nullptr, bin::create_lock_bucket_refused(true, true));
+  EXPECT_EQ(nullptr, bin::create_lock_bucket_refused(false, false));
+  EXPECT_EQ(nullptr, bin::create_lock_bucket_refused(false, true));
+}
+
+TEST(ObjlockBin, AdminToolBypassOnlyWhenSet)
+{
+  // the radosgw daemon never calls set_admin_tool(); radosgw-admin does,
+  // first thing in main(). This test binary is neither until it calls it.
+  EXPECT_FALSE(bin::admin_tool());
+  bin::set_admin_tool();
+  EXPECT_TRUE(bin::admin_tool());
 }
 
 TEST(ObjlockBin, LockConfigSystemMayOnlyRaise)
@@ -307,7 +364,7 @@ TEST(ObjlockBin, LockConfigTooLongRefusedForEveryone)
   EXPECT_NE(nullptr, bin::lock_config_change_refused(
       lock_no_rule(), lock_years(600), true));
   EXPECT_EQ(nullptr, bin::lock_config_change_refused(
-      lock_no_rule(), lock_days(36500), false));
+      lock_no_rule(), lock_days(36500), true));
   // the operator raising past the limit (213504 days wrapped to 25 minutes)
   EXPECT_NE(nullptr, bin::lock_config_change_refused(
       lock_days(1, "COMPLIANCE"), lock_days(213504, "COMPLIANCE"), true));

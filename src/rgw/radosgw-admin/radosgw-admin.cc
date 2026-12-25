@@ -54,6 +54,7 @@ extern "C" {
 #include "rgw_user.h"
 #include "rgw_otp.h"
 #include "rgw_rados.h"
+#include "rgw_object_lock.h"
 #include "rgw_acl.h"
 #include "rgw_acl_s3.h"
 #include "rgw_datalog.h"
@@ -3560,6 +3561,10 @@ int main(int argc, const char **argv)
   auto cct = rgw_global_init(&defaults, args, CEPH_ENTITY_TYPE_CLIENT,
 			     CODE_ENVIRONMENT_UTILITY, 0);
   ceph::async::io_context_pool context_pool(cct->_conf->rgw_thread_pool_size);
+
+  // the cluster root's tool: its deletions (object rm, bucket rm
+  // --purge-objects, ...) are not refused by the object lock recycle bin
+  rgw::objlock_bin::set_admin_tool();
 
   // for region -> zonegroup conversion (must happen before common_init_finish())
   if (!g_conf()->rgw_region.empty() && g_conf()->rgw_zonegroup.empty()) {

@@ -283,22 +283,60 @@ bool lowers_default_retention(const RGWObjectLock& cur,
                               const RGWObjectLock& next);
 
 /* Why replacing the bucket's object lock configuration `cur` by `next` is
- * refused, or nullptr if it is allowed. Once the bucket has a default
- * retention, nobody may lower or remove it or switch its mode from
- * COMPLIANCE to GOVERNANCE, and only a system request (the operator) may
- * change it at all: raise the period, or switch GOVERNANCE to COMPLIANCE.
- * Otherwise an owner key could raise N to a hundred years, and as N can
- * never be lowered again that lock bomb would be permanent. A period above
- * the limits (default_retention_too_long()) is refused for everyone. */
+ * refused, or nullptr if it is allowed. Only a system request (the
+ * operator) may set an object lock configuration at all: the first rule of
+ * a bucket, turning object lock on for an existing versioned bucket, or any
+ * later change. Otherwise an owner key could set N to a hundred years as
+ * the first rule (or raise it later), and as N can never be lowered again
+ * that lock bomb would be permanent. Once the bucket has a default
+ * retention, the operator may only raise the period or switch GOVERNANCE to
+ * COMPLIANCE; nobody may lower or remove it or switch COMPLIANCE to
+ * GOVERNANCE. A period above the limits (default_retention_too_long()) is
+ * refused for everyone. */
 const char* lock_config_change_refused(const RGWObjectLock& cur,
                                        const RGWObjectLock& next,
                                        bool system_request);
 
-/* May a client set a retention ending at `until`? Not later than
- * now + default retention (+ slack for client clock skew); anything goes
- * if the bucket has no default retention. */
+/* Is a retention ending at `until` within now + default retention (+ slack
+ * for client clock skew)? True if `lock` has no default retention; see
+ * client_retention_refused() for what a client may set. */
 bool retention_within_default(const RGWObjectLock& lock, ceph::real_time until,
                               ceph::real_time now, ceph::timespan slack);
+
+/* Why a client may not set a retention ending at `until` on a version in a
+ * bucket (x-amz-object-lock-* headers on PUT / COPY / CreateMultipartUpload,
+ * PUT ?retention, or completing an upload that was created with such
+ * headers), or nullptr if it may. `lock_enabled` / `lock`: the bucket's
+ * object lock flag and configuration. System requests (the operator) may set
+ * any retention. Otherwise:
+ * - in an object lock bucket without a default retention, none: there is no
+ *   N to cap it by, so any date would be a lock bomb; on NK clusters the
+ *   operator creates object lock buckets and sets their rule right away;
+ * - with a default retention of N, up to now + N (+ slack).
+ * Buckets without object lock: nullptr, S3 refuses lock headers there. */
+const char* client_retention_refused(bool lock_enabled,
+                                     const RGWObjectLock& lock,
+                                     bool system_request,
+                                     ceph::real_time until,
+                                     ceph::real_time now,
+                                     ceph::timespan slack);
+
+/* Why a client may not create a bucket with object lock enabled
+ * (x-amz-bucket-object-lock-enabled: true), or nullptr. Only the operator
+ * (a system request) creates object lock buckets: their first rule decides
+ * how long nobody can delete anything in them. */
+const char* create_lock_bucket_refused(bool obj_lock_enabled,
+                                       bool system_request);
+
+/* radosgw-admin, the cluster root's tool, deletes objects as upstream Ceph
+ * does: its deletions (rgw_remove_object(): object rm, bucket rm
+ * --purge-objects, user rm --purge-data, ...) are not refused by the bin.
+ * Only radosgw-admin's main() calls set_admin_tool(); the radosgw daemon
+ * (S3, Swift, the admin REST API, lifecycle, the object expirer) never
+ * does, so nothing that reaches the daemon over the network can bypass the
+ * bin. */
+void set_admin_tool();
+bool admin_tool();
 
 /* Instances "" and "null" both name the null version. */
 bool same_instance(std::string_view a, std::string_view b);

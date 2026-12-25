@@ -8,6 +8,7 @@
 #include "rgw_bucket.h"
 #include "rgw_op.h"
 #include "rgw_bucket_sync.h"
+#include "rgw_object_lock.h"
 
 #include "services/svc_zone.h"
 #include "services/svc_bucket.h"
@@ -157,8 +158,13 @@ int rgw_remove_object(const DoutPrefixProvider *dpp,
   std::unique_ptr<rgw::sal::Object> object = bucket->get_object(key);
 
   const uint32_t possible_force_flag = force ? rgw::sal::FLAG_FORCE_OP : 0;
+  /* object lock recycle bin: radosgw-admin (object rm, bucket rm
+   * --purge-objects, user rm --purge-data, ...) deletes protected versions
+   * like upstream radosgw-admin; the daemon never sets admin_tool() */
+  const uint32_t bin_bypass_flag =
+      rgw::objlock_bin::admin_tool() ? rgw::sal::FLAG_BYPASS_OBJLOCK_BIN : 0;
 
-  return object->delete_object(dpp, y, rgw::sal::FLAG_LOG_OP | possible_force_flag, nullptr, nullptr);
+  return object->delete_object(dpp, y, rgw::sal::FLAG_LOG_OP | possible_force_flag | bin_bypass_flag, nullptr, nullptr);
 }
 
 static void set_err_msg(std::string *sink, std::string msg)

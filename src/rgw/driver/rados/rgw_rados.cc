@@ -6612,7 +6612,8 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
        * (rgw::objlock_bin::version_currency()) */
       rgw::objlock_bin::Currency bin_currency;
       const bool bin_active =
-          RGWRados::objlock_bin_active(target->get_bucket_info()) && !force;
+          RGWRados::objlock_bin_active(target->get_bucket_info()) && !force &&
+          !params.objlock_bin_bypass;
       if (bin_active) {
         std::optional<rgw::objlock_bin::OlhView> olh;
         r = store->objlock_bin_get_olh(dpp, target->get_bucket_info(), obj,
