@@ -9037,9 +9037,19 @@ void RGWPutBucketPolicy::execute(optional_yield y)
         attrs[RGW_ATTR_IAM_POLICY].clear();
         attrs[RGW_ATTR_IAM_POLICY].append(p.text);
         if (s->info.env->exists("HTTP_X_AMZ_CONFIRM_REMOVE_SELF_BUCKET_ACCESS")) {
-          attrs[RGW_ATTR_IAM_POLICY_REMOVE_SELF_ACCESS].clear();
+          // The flag is tested by presence only, but it must carry a value:
+          // RGWSI_SysObj_Core::write() skips empty attrs, so an empty flag
+          // was never written to the bucket instance object and only lived
+          // in the bucket info cache (lost after rgw_cache_expiry_interval
+          // or a restart).
+          bufferlist& flag = attrs[RGW_ATTR_IAM_POLICY_REMOVE_SELF_ACCESS];
+          flag.clear();
+          flag.append("true");
         } else {
           attrs.erase(RGW_ATTR_IAM_POLICY_REMOVE_SELF_ACCESS);
+          // merge_and_store_attrs() only adds/overwrites keys, so drop the
+          // stored flag explicitly as well.
+          s->bucket->get_attrs().erase(RGW_ATTR_IAM_POLICY_REMOVE_SELF_ACCESS);
         }
         op_ret = s->bucket->merge_and_store_attrs(this, attrs, s->yield);
         return op_ret;
