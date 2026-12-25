@@ -4164,6 +4164,86 @@ static bool verify_object_lock_header_permission(const DoutPrefixProvider* dpp,
   return true;
 }
 
+/*
+ * Object lock recycle bin. In a bucket with object lock enabled and a
+ * default retention rule of N days (or years), RGWRados locks every version
+ * that stops being current until at least now + N (COMPLIANCE), so a
+ * deleted or overwritten object stays recoverable for N days (see
+ * RGWRados::objlock_bin_active()). These rules keep a client of such a
+ * bucket from undoing that; system users (multisite, the operator's
+ * management tooling) are exempt:
+ * - the default retention can't be lowered or removed, otherwise a client
+ *   would first set N to one day and then delete;
+ * - a retention set by the client (x-amz-object-lock-* headers or
+ *   PUT ?retention) can't end later than now + N, so nobody can fill the
+ *   bucket with data that can't be deleted for years ("lock bomb");
+ *   retention up to N, as backup software sets it, is unaffected;
+ * - the lifecycle configuration can't be set or deleted by clients in any
+ *   object lock bucket: a rule that expires current versions moves files to
+ *   the bin without anyone deleting them, and a rule can't be compared as
+ *   "longer" or "shorter" once there are several rules and filters.
+ * Legal hold is unchanged: it has no end date, and whoever may set it may
+ * also remove it, so it can't be used to make data undeletable for others.
+ */
+static constexpr auto objlock_bin_retention_slack = std::chrono::minutes(15);
+
+static bool objlock_bin_has_default(const req_state* s)
+{
+  if (!s->bucket) {
+    return false;
+  }
+  const RGWBucketInfo& info = s->bucket->get_info();
+  return info.obj_lock_enabled() && info.obj_lock.has_rule();
+}
+
+/* is a client supplied retain-until date allowed in this bucket? */
+static bool objlock_bin_retention_allowed(const DoutPrefixProvider* dpp,
+                                          req_state* s,
+                                          const ceph::real_time& until)
+{
+  if (s->system_request || !objlock_bin_has_default(s)) {
+    return true;
+  }
+  if (rgw::objlock_bin::retention_within_default(s->bucket->get_info().obj_lock,
+                                                 until, ceph::real_clock::now(),
+                                                 objlock_bin_retention_slack)) {
+    return true;
+  }
+  s->err.message = "retain-until date is later than the bucket's default "
+      "retention period allows";
+  ldpp_dout(dpp, 4) << "ERROR: " << s->err.message << dendl;
+  return false;
+}
+
+/* the same for the x-amz-object-lock-retain-until-date upload header */
+static bool objlock_bin_lock_header_allowed(const DoutPrefixProvider* dpp,
+                                            req_state* s)
+{
+  const char* date = s->info.env->get("HTTP_X_AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE");
+  if (!date) {
+    return true;
+  }
+  boost::optional<ceph::real_time> until = ceph::from_iso_8601(date);
+  if (!until) {
+    return true; /* rejected as invalid by get_params() */
+  }
+  return objlock_bin_retention_allowed(dpp, s, *until);
+}
+
+/* may the client change the lifecycle configuration of this bucket? */
+static bool objlock_bin_lifecycle_allowed(const DoutPrefixProvider* dpp,
+                                          req_state* s)
+{
+  if (s->system_request || !s->bucket ||
+      !s->bucket->get_info().obj_lock_enabled()) {
+    return true;
+  }
+  s->err.message = "the lifecycle configuration of an object lock bucket "
+      "can only be changed by the operator";
+  ldpp_dout(dpp, 4) << "ERROR: " << s->err.message << dendl;
+  return false;
+}
+
 int RGWPutObj::verify_permission(optional_yield y)
 {
   if (! copy_source.empty()) {
@@ -4227,6 +4307,9 @@ int RGWPutObj::verify_permission(optional_yield y)
     rgw_iam_add_buckettags(this, s);
 
   if (!verify_object_lock_header_permission(this, s)) {
+    return -EACCES;
+  }
+  if (!objlock_bin_lock_header_allowed(this, s)) {
     return -EACCES;
   }
 
@@ -6095,6 +6178,9 @@ int RGWCopyObj::verify_permission(optional_yield y)
   if (!verify_object_lock_header_permission(this, s)) {
     return -EACCES;
   }
+  if (!objlock_bin_lock_header_allowed(this, s)) {
+    return -EACCES;
+  }
 
   if (!verify_bucket_permission(this, s, ARN(s->object->get_obj()),
                                 rgw::IAM::s3PutObject)) {
@@ -6473,6 +6559,10 @@ int RGWPutLC::verify_permission(optional_yield y)
   if (!perm)
     return -EACCES;
 
+  if (!objlock_bin_lifecycle_allowed(this, s)) {
+    return -EACCES;
+  }
+
   return 0;
 }
 
@@ -6486,6 +6576,10 @@ int RGWDeleteLC::verify_permission(optional_yield y)
   perm = verify_bucket_permission(this, s, rgw::IAM::s3PutLifecycleConfiguration);
   if (!perm)
     return -EACCES;
+
+  if (!objlock_bin_lifecycle_allowed(this, s)) {
+    return -EACCES;
+  }
 
   return 0;
 }
@@ -6994,6 +7088,9 @@ int RGWInitMultipart::verify_permission(optional_yield y)
   rgw_iam_add_crypt_attrs(s->env, s->info.crypt_attribute_map);
 
   if (!verify_object_lock_header_permission(this, s)) {
+    return -EACCES;
+  }
+  if (!objlock_bin_lock_header_allowed(this, s)) {
     return -EACCES;
   }
 
@@ -9273,6 +9370,19 @@ void RGWPutBucketObjectLock::execute(optional_yield y)
     op_ret = -ERR_INVALID_RETENTION_PERIOD;
     return;
   }
+  if (!s->system_request && objlock_bin_has_default(s)) {
+    /* object lock recycle bin: the default retention is the time a deleted
+     * or overwritten version stays recoverable; clients can raise it but
+     * not lower or remove it */
+    if (rgw::objlock_bin::lowers_default_retention(
+            s->bucket->get_info().obj_lock, obj_lock, ceph::real_clock::now())) {
+      s->err.message = "the default retention period of this bucket can't "
+          "be lowered or removed";
+      ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
+      op_ret = -EACCES;
+      return;
+    }
+  }
 
   op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
                                          &data, nullptr, s->info, s->err, y);
@@ -9383,6 +9493,10 @@ void RGWPutObjRetention::execute(optional_yield y)
     s->err.message = "the retain-until date must be in the future";
     ldpp_dout(this, 0) << "ERROR: " << s->err.message << dendl;
     op_ret = -EINVAL;
+    return;
+  }
+  if (!objlock_bin_retention_allowed(this, s, obj_retention.get_retain_until_date())) {
+    op_ret = -EACCES;
     return;
   }
   bufferlist bl;
