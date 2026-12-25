@@ -9718,14 +9718,18 @@ int RGWRados::objlock_bin_extend(const DoutPrefixProvider *dpp,
     bufferlist bl;
     retention.encode(bl);
 
-    /* Write only the retention xattr of the head object: no bucket index
-     * update (the index entry holds no retention) and no new id tag. With
-     * set_attrs() the index prepare/complete of the plain key raced with a
-     * concurrent link_olh() that converts a plain or null-version key to a
-     * versioned one: the complete overwrote the new version marker and left
-     * pending ops behind, and the key vanished from listings for good. The
-     * id tag guard makes sure the version we decided on is the one we lock
-     * (a rewrite or removal of it in between gives -ECANCELED / -ENOENT).
+    /* Write the retention xattr of the head object without a bucket index
+     * update (the index entry holds no retention). With set_attrs() the
+     * index prepare/complete of the plain key raced with a concurrent
+     * link_olh() that converts a plain or null-version key to a versioned
+     * one: the complete overwrote the new version marker and left pending
+     * ops behind, and the key vanished from listings for good.
+     * The id tag guard makes sure the version we decided on is the one we
+     * lock (a rewrite or removal of it in between gives -ECANCELED /
+     * -ENOENT). A new id tag, as set_attrs() writes, makes any concurrent
+     * read-modify-write of this version that read it before us (PUT
+     * ?retention shortening a GOVERNANCE lock with bypass, say) fail its
+     * own guard instead of overwriting our lock.
      * The mtime is kept: it is when this version was written, and lifecycle
      * uses it as the noncurrent time of the version below. No bilog entry:
      * every zone runs the bin itself when it applies the overwrite or the
@@ -9742,6 +9746,11 @@ int RGWRados::objlock_bin_extend(const DoutPrefixProvider *dpp,
       op.assert_exists();
     }
     op.setxattr(RGW_ATTR_OBJECT_RETENTION, bl);
+    std::string tag;
+    append_rand_alpha(cct, tag, tag, 32);
+    bufferlist tagbl;
+    tagbl.append(tag.c_str(), tag.size() + 1);
+    op.setxattr(RGW_ATTR_ID_TAG, tagbl);
     struct timespec mtime_ts = real_clock::to_timespec(state->mtime);
     op.mtime2(&mtime_ts);
     r = rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(op), y);
