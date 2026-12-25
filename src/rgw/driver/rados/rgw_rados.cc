@@ -6611,7 +6611,9 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
        * looks current even when the null version is not
        * (rgw::objlock_bin::version_currency()) */
       rgw::objlock_bin::Currency bin_currency;
-      if (RGWRados::objlock_bin_active(target->get_bucket_info()) && !force) {
+      const bool bin_active =
+          RGWRados::objlock_bin_active(target->get_bucket_info()) && !force;
+      if (bin_active) {
         std::optional<rgw::objlock_bin::OlhView> olh;
         r = store->objlock_bin_get_olh(dpp, target->get_bucket_info(), obj,
                                        &olh, y);
@@ -6651,6 +6653,17 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
           if (r < 0) {
             return r;
           }
+        }
+      } else if (bin_active) {
+        /* a noncurrent version: rgw_op checked its lock before we read the
+         * OLH entry, and a concurrent overwrite may have locked it (then
+         * linked a new version) in between. Read the lock again now that the
+         * OLH entry says it is noncurrent; every bin lock is written before
+         * the link that makes a version noncurrent. */
+        r = store->objlock_bin_refuse_locked(dpp, target->get_ctx(),
+                                             target->get_bucket_info(), obj, y);
+        if (r < 0) {
+          return r;
         }
       }
 
@@ -9704,18 +9717,34 @@ int RGWRados::objlock_bin_extend(const DoutPrefixProvider *dpp,
     const ceph::real_time until = retention.get_retain_until_date();
     bufferlist bl;
     retention.encode(bl);
-    std::map<std::string, bufferlist> attrs;
-    attrs[RGW_ATTR_OBJECT_RETENTION] = std::move(bl);
 
-    obj_ctx.set_atomic(version_obj, true);
-    const bool log_op = svc.zone->need_to_log_data();
-    /* keep the mtime: it is when this version was written, and lifecycle
-     * uses it as the noncurrent time of the version below. +1ns lets
-     * multisite sync pick up the changed attribute (as set_obj_attrs()) */
-    const ceph::real_time mtime =
-      log_op ? state->mtime + std::chrono::nanoseconds(1) : state->mtime;
-    r = set_attrs(dpp, &obj_ctx, bucket_info, version_obj, attrs, nullptr,
-                  y, log_op, mtime);
+    /* Write only the retention xattr of the head object: no bucket index
+     * update (the index entry holds no retention) and no new id tag. With
+     * set_attrs() the index prepare/complete of the plain key raced with a
+     * concurrent link_olh() that converts a plain or null-version key to a
+     * versioned one: the complete overwrote the new version marker and left
+     * pending ops behind, and the key vanished from listings for good. The
+     * id tag guard makes sure the version we decided on is the one we lock
+     * (a rewrite or removal of it in between gives -ECANCELED / -ENOENT).
+     * The mtime is kept: it is when this version was written, and lifecycle
+     * uses it as the noncurrent time of the version below. No bilog entry:
+     * every zone runs the bin itself when it applies the overwrite or the
+     * delete. */
+    rgw_rados_ref ref;
+    r = get_obj_head_ref(dpp, bucket_info, version_obj, &ref);
+    if (r < 0) {
+      break;
+    }
+    librados::ObjectWriteOperation op;
+    if (state->obj_tag.length() > 0 && !state->fake_tag) {
+      op.cmpxattr(RGW_ATTR_ID_TAG, LIBRADOS_CMPXATTR_OP_EQ, state->obj_tag);
+    } else {
+      op.assert_exists();
+    }
+    op.setxattr(RGW_ATTR_OBJECT_RETENTION, bl);
+    struct timespec mtime_ts = real_clock::to_timespec(state->mtime);
+    op.mtime2(&mtime_ts);
+    r = rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(op), y);
     obj_ctx.invalidate(version_obj);
     if (r == -ECANCELED) {
       continue; /* raced with another change of this version, reload */
@@ -9734,6 +9763,51 @@ int RGWRados::objlock_bin_extend(const DoutPrefixProvider *dpp,
         << version_obj << " r=" << r << dendl;
   }
   return r;
+}
+
+int RGWRados::objlock_bin_refuse_locked(const DoutPrefixProvider *dpp,
+                                        RGWObjectCtx& obj_ctx,
+                                        RGWBucketInfo& bucket_info,
+                                        const rgw_obj& src_obj,
+                                        optional_yield y)
+{
+  rgw_obj version_obj = src_obj;
+  if (version_obj.key.instance == "null") {
+    version_obj.key.instance.clear();
+  }
+  obj_ctx.invalidate(version_obj);
+  RGWObjState *state = nullptr;
+  RGWObjManifest *manifest = nullptr;
+  int r = get_obj_state(dpp, &obj_ctx, bucket_info, version_obj, &state,
+                        &manifest, false, y);
+  if (r == -ENOENT) {
+    return 0;
+  }
+  if (r < 0) {
+    return r;
+  }
+  if (!state->exists || (state->is_olh && !manifest)) {
+    return 0; /* gone or a delete marker: nothing locked */
+  }
+  auto it = state->attrset.find(RGW_ATTR_OBJECT_RETENTION);
+  if (it == state->attrset.end()) {
+    return 0;
+  }
+  RGWObjectRetention retention;
+  try {
+    auto bi = it->second.cbegin();
+    retention.decode(bi);
+  } catch (buffer::error&) {
+    ldpp_dout(dpp, 0) << "ERROR: objlock bin: failed to decode retention of "
+        << version_obj << dendl;
+    return -EIO;
+  }
+  if (rgw::objlock_bin::compliance_locked(&retention, ceph::real_clock::now())) {
+    ldpp_dout(dpp, 5) << "objlock bin: " << version_obj << " was locked by a "
+        "concurrent request, refusing to delete it" << dendl;
+    return -EACCES;
+  }
+  return 0;
 }
 
 int RGWRados::objlock_bin_get_olh(const DoutPrefixProvider *dpp,

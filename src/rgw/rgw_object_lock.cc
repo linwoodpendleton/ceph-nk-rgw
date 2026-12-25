@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 
 using namespace std;
 
@@ -145,24 +146,13 @@ bool RGWObjectLegalHold::is_enabled() const {
 
 namespace rgw::objlock_bin {
 
-std::optional<RGWObjectRetention>
-retention_when_noncurrent(const RGWObjectLock& lock,
-                          const RGWObjectRetention* existing,
-                          ceph::real_time now, ceph::timespan slack)
+/* t + d, saturated at the largest real_time (uint64 nanoseconds) */
+static ceph::real_time add_saturated(ceph::real_time t, ceph::timespan d)
 {
-  if (!lock.has_rule()) {
-    return std::nullopt;
-  }
-  const ceph::real_time target = lock.get_lock_until_date(now);
-  ceph::real_time until = target;
-  if (existing) {
-    if (existing->get_mode() == "COMPLIANCE" &&
-        existing->get_retain_until_date() + slack >= target) {
-      return std::nullopt;
-    }
-    until = std::max(until, existing->get_retain_until_date());
-  }
-  return RGWObjectRetention("COMPLIANCE", until);
+  constexpr uint64_t max_ns = std::numeric_limits<uint64_t>::max();
+  const uint64_t base = t.time_since_epoch().count();
+  const uint64_t add = d.count();
+  return ceph::real_time(ceph::timespan(add > max_ns - base ? max_ns : base + add));
 }
 
 /* the default retention period in seconds; int64 holds any int Days or
@@ -174,6 +164,63 @@ static int64_t default_period_seconds(const RGWObjectLock& lock)
   }
   return int64_t(std::max(lock.get_years(), 0)) *
       std::chrono::duration_cast<std::chrono::seconds>(std::chrono::years(1)).count();
+}
+
+std::optional<RGWObjectRetention>
+retention_when_noncurrent(const RGWObjectLock& lock,
+                          const RGWObjectRetention* existing,
+                          ceph::real_time now, ceph::timespan slack)
+{
+  if (!lock.has_rule()) {
+    return std::nullopt;
+  }
+  const ceph::real_time target = default_until(lock, now);
+  ceph::real_time until = target;
+  if (existing) {
+    if (existing->get_mode() == "COMPLIANCE" &&
+        add_saturated(existing->get_retain_until_date(), slack) >= target) {
+      return std::nullopt;
+    }
+    until = std::max(until, existing->get_retain_until_date());
+  }
+  return RGWObjectRetention("COMPLIANCE", until);
+}
+
+bool default_retention_too_long(const RGWObjectLock& lock)
+{
+  if (!lock.has_rule()) {
+    return false;
+  }
+  return lock.get_days() > max_default_days ||
+         lock.get_years() > max_default_years;
+}
+
+ceph::real_time default_until(const RGWObjectLock& lock, ceph::real_time now)
+{
+  if (!lock.has_rule()) {
+    return ceph::real_time();
+  }
+  constexpr uint64_t max_ns = std::numeric_limits<uint64_t>::max();
+  const uint64_t secs = uint64_t(default_period_seconds(lock));
+  if (secs > max_ns / 1000000000ull) {
+    return ceph::real_time(ceph::timespan(max_ns));
+  }
+  return add_saturated(now, ceph::timespan(secs * 1000000000ull));
+}
+
+bool compliance_locked(const RGWObjectRetention* retention, ceph::real_time now)
+{
+  return retention && retention->get_mode() == "COMPLIANCE" &&
+         retention->get_retain_until_date() > now;
+}
+
+bool expiry_blocked(const RGWObjectRetention* retention,
+                    const RGWObjectLegalHold* legal_hold, ceph::real_time now)
+{
+  if (legal_hold && legal_hold->is_enabled()) {
+    return true;
+  }
+  return retention && retention->get_retain_until_date() > now;
 }
 
 bool lowers_default_retention(const RGWObjectLock& cur,
@@ -192,6 +239,10 @@ const char* lock_config_change_refused(const RGWObjectLock& cur,
                                        const RGWObjectLock& next,
                                        bool system_request)
 {
+  if (default_retention_too_long(next)) {
+    return "the default retention period can be at most 36500 days or "
+        "100 years";
+  }
   if (!cur.has_rule()) {
     return nullptr; /* no default retention yet: setting one is allowed */
   }
@@ -218,7 +269,7 @@ bool retention_within_default(const RGWObjectLock& lock, ceph::real_time until,
   if (!lock.has_rule()) {
     return true;
   }
-  return until <= lock.get_lock_until_date(now) + slack;
+  return until <= add_saturated(default_until(lock, now), slack);
 }
 
 bool same_instance(std::string_view a, std::string_view b)

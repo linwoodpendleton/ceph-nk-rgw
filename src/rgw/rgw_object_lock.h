@@ -248,6 +248,34 @@ retention_when_noncurrent(const RGWObjectLock& lock,
                           const RGWObjectRetention* existing,
                           ceph::real_time now, ceph::timespan slack);
 
+/* The longest default retention period accepted (AWS has the same limits).
+ * real_time counts nanoseconds in a uint64, so dates past about 2554 wrap
+ * around; a much longer period would make every lock date wrong, and as a
+ * period can't be lowered again the bucket would be stuck with it. */
+inline constexpr int max_default_days = 36500;
+inline constexpr int max_default_years = 100;
+
+/* Is the default retention of `lock` longer than the limits above? Checked
+ * for everyone, also for the first rule of a bucket. */
+bool default_retention_too_long(const RGWObjectLock& lock);
+
+/* now + the default retention period of `lock`, saturated at the largest
+ * real_time instead of wrapping around (a rule written before the limits
+ * existed may be longer). real_time() if there is no rule. */
+ceph::real_time default_until(const RGWObjectLock& lock, ceph::real_time now);
+
+/* Does `retention` (nullptr: none) keep a version from being deleted by
+ * anyone at `now`? COMPLIANCE only: a GOVERNANCE lock may be bypassed by a
+ * request the driver can't see, that one is checked in rgw_op. Every lock
+ * the bin writes is COMPLIANCE. */
+bool compliance_locked(const RGWObjectRetention* retention, ceph::real_time now);
+
+/* May the object expirer (Swift X-Delete-At / X-Delete-After) delete a
+ * version with this retention / legal hold (nullptr: none)? Not while any
+ * retention runs or a legal hold is on: the expirer can't bypass a lock. */
+bool expiry_blocked(const RGWObjectRetention* retention,
+                    const RGWObjectLegalHold* legal_hold, ceph::real_time now);
+
 /* Would replacing the bucket's object lock configuration `cur` by `next`
  * lower or remove its default retention? Compares the periods, not dates,
  * so Days and Years compare the same at any time. */
@@ -260,7 +288,8 @@ bool lowers_default_retention(const RGWObjectLock& cur,
  * COMPLIANCE to GOVERNANCE, and only a system request (the operator) may
  * change it at all: raise the period, or switch GOVERNANCE to COMPLIANCE.
  * Otherwise an owner key could raise N to a hundred years, and as N can
- * never be lowered again that lock bomb would be permanent. */
+ * never be lowered again that lock bomb would be permanent. A period above
+ * the limits (default_retention_too_long()) is refused for everyone. */
 const char* lock_config_change_refused(const RGWObjectLock& cur,
                                        const RGWObjectLock& next,
                                        bool system_request);

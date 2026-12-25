@@ -4187,6 +4187,10 @@ static bool verify_object_lock_header_permission(const DoutPrefixProvider* dpp,
  *   "longer" or "shorter" once there are several rules and filters.
  * Legal hold is unchanged: it has no end date, and whoever may set it may
  * also remove it, so it can't be used to make data undeletable for others.
+ * The checks run in execute(), not in verify_permission(): rgw_process
+ * overrides a verify_permission() failure for --admin users, who are not
+ * exempt. A default retention longer than 36500 days or 100 years is
+ * refused for everyone (rgw::objlock_bin::default_retention_too_long()).
  */
 static constexpr auto objlock_bin_retention_slack = std::chrono::minutes(15);
 
@@ -4329,9 +4333,6 @@ int RGWPutObj::verify_permission(optional_yield y)
     rgw_iam_add_buckettags(this, s);
 
   if (!verify_object_lock_header_permission(this, s)) {
-    return -EACCES;
-  }
-  if (!objlock_bin_lock_header_allowed(this, s)) {
     return -EACCES;
   }
 
@@ -4509,6 +4510,13 @@ void RGWPutObj::execute(optional_yield y)
   
   off_t fst;
   off_t lst;
+
+  /* object lock recycle bin: checked here, not in verify_permission(),
+   * where a failure is overridden for --admin users */
+  if (!objlock_bin_lock_header_allowed(this, s)) {
+    op_ret = -EACCES;
+    return;
+  }
 
   auto counters = rgw::op_counters::get(s);
 
@@ -6200,9 +6208,6 @@ int RGWCopyObj::verify_permission(optional_yield y)
   if (!verify_object_lock_header_permission(this, s)) {
     return -EACCES;
   }
-  if (!objlock_bin_lock_header_allowed(this, s)) {
-    return -EACCES;
-  }
 
   if (!verify_bucket_permission(this, s, ARN(s->object->get_obj()),
                                 rgw::IAM::s3PutObject)) {
@@ -6277,6 +6282,12 @@ void RGWCopyObj::pre_exec()
 
 void RGWCopyObj::execute(optional_yield y)
 {
+  /* object lock recycle bin: checked here, not in verify_permission(),
+   * where a failure is overridden for --admin users */
+  if (!objlock_bin_lock_header_allowed(this, s)) {
+    op_ret = -EACCES;
+    return;
+  }
   if (init_common() < 0)
     return;
 
@@ -6581,10 +6592,6 @@ int RGWPutLC::verify_permission(optional_yield y)
   if (!perm)
     return -EACCES;
 
-  if (!objlock_bin_lifecycle_allowed(this, s)) {
-    return -EACCES;
-  }
-
   return 0;
 }
 
@@ -6598,10 +6605,6 @@ int RGWDeleteLC::verify_permission(optional_yield y)
   perm = verify_bucket_permission(this, s, rgw::IAM::s3PutLifecycleConfiguration);
   if (!perm)
     return -EACCES;
-
-  if (!objlock_bin_lifecycle_allowed(this, s)) {
-    return -EACCES;
-  }
 
   return 0;
 }
@@ -6753,6 +6756,12 @@ void RGWPutACLs::execute(optional_yield y)
 
 void RGWPutLC::execute(optional_yield y)
 {
+  /* object lock recycle bin: checked here, not in verify_permission(),
+   * where a failure is overridden for --admin users */
+  if (!objlock_bin_lifecycle_allowed(this, s)) {
+    op_ret = -EACCES;
+    return;
+  }
   if (const auto& current_index = s->bucket->get_info().layout.current_index;
       current_index.layout.type == rgw::BucketIndexType::Indexless) {
     s->err.message = "Indexless buckets do not support lifecycle policy";
@@ -6858,6 +6867,12 @@ void RGWPutLC::execute(optional_yield y)
 
 void RGWDeleteLC::execute(optional_yield y)
 {
+  /* object lock recycle bin: checked here, not in verify_permission(),
+   * where a failure is overridden for --admin users */
+  if (!objlock_bin_lifecycle_allowed(this, s)) {
+    op_ret = -EACCES;
+    return;
+  }
   op_ret = rgw_forward_request_to_master(this, *s->penv.site, s->owner.id,
                                          nullptr, nullptr, s->info, s->err, y);
   if (op_ret < 0) {
@@ -7112,9 +7127,6 @@ int RGWInitMultipart::verify_permission(optional_yield y)
   if (!verify_object_lock_header_permission(this, s)) {
     return -EACCES;
   }
-  if (!objlock_bin_lock_header_allowed(this, s)) {
-    return -EACCES;
-  }
 
   if (!verify_bucket_permission(this, s, ARN(s->object->get_obj()),
                                 rgw::IAM::s3PutObject)) {
@@ -7131,6 +7143,12 @@ void RGWInitMultipart::pre_exec()
 
 void RGWInitMultipart::execute(optional_yield y)
 {
+  /* object lock recycle bin: checked here, not in verify_permission(),
+   * where a failure is overridden for --admin users */
+  if (!objlock_bin_lock_header_allowed(this, s)) {
+    op_ret = -EACCES;
+    return;
+  }
   multipart_trace = tracing::rgw::tracer.start_trace(tracing::rgw::MULTIPART, s->trace_enabled);
   bufferlist aclbl, tracebl;
 
@@ -9388,6 +9406,17 @@ void RGWPutBucketObjectLock::execute(optional_yield y)
   }
   if (obj_lock.has_rule() && !obj_lock.retention_period_valid()) {
     s->err.message = "retention period must be a positive integer value";
+    ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
+    op_ret = -ERR_INVALID_RETENTION_PERIOD;
+    return;
+  }
+  /* real_time holds dates up to about 2554 only: a longer period wraps the
+   * lock dates around, and as it can't be lowered again the bucket would be
+   * stuck with locks of minutes. Refused for everyone, also for the first
+   * rule (AWS has the same limits). */
+  if (rgw::objlock_bin::default_retention_too_long(obj_lock)) {
+    s->err.message = "the default retention period can be at most 36500 "
+        "days or 100 years";
     ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
     op_ret = -ERR_INVALID_RETENTION_PERIOD;
     return;

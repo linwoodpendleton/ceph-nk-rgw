@@ -3413,6 +3413,39 @@ int RadosObject::handle_obj_expiry(const DoutPrefixProvider* dpp, optional_yield
     return 0;
   }
 
+  /* object lock: the expirer (Swift X-Delete-At / X-Delete-After) can't
+   * bypass a retention or a legal hold; such a version stays, and the
+   * hint is dropped (rgw::objlock_bin::expiry_blocked()) */
+  if (bucket->get_info().obj_lock_enabled()) {
+    std::optional<RGWObjectRetention> retention;
+    std::optional<RGWObjectLegalHold> legal_hold;
+    try {
+      if (auto it = get_attrs().find(RGW_ATTR_OBJECT_RETENTION);
+          it != get_attrs().end()) {
+        auto bi = it->second.cbegin();
+        retention.emplace();
+        retention->decode(bi);
+      }
+      if (auto it = get_attrs().find(RGW_ATTR_OBJECT_LEGAL_HOLD);
+          it != get_attrs().end()) {
+        auto bi = it->second.cbegin();
+        legal_hold.emplace();
+        legal_hold->decode(bi);
+      }
+    } catch (buffer::error&) {
+      ldpp_dout(dpp, 0) << "ERROR: handle_obj_expiry Obj:" << get_key()
+          << ", failed to decode object lock attrs, not deleting" << dendl;
+      return -EIO;
+    }
+    if (rgw::objlock_bin::expiry_blocked(retention ? &*retention : nullptr,
+                                         legal_hold ? &*legal_hold : nullptr,
+                                         ceph::real_clock::now())) {
+      ldpp_dout(dpp, 5) << "handle_obj_expiry Obj:" << get_key()
+          << " is object locked, not deleting it" << dendl;
+      return 0;
+    }
+  }
+
   set_atomic(true);
   map<string, bufferlist> attrs = get_attrs();
   RGWRados::Object op_target(store->getRados(), bucket->get_info(), *rados_ctx, get_obj());

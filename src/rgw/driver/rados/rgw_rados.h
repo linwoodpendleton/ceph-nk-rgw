@@ -1515,6 +1515,11 @@ int restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
                                   bool* promotes,
                                   std::optional<std::string>* extended_instance,
                                   optional_yield y);
+  /* -EACCES if version `obj` is COMPLIANCE locked now (read afresh) */
+  int objlock_bin_refuse_locked(const DoutPrefixProvider *dpp,
+                                RGWObjectCtx& obj_ctx,
+                                RGWBucketInfo& bucket_info,
+                                const rgw_obj& obj, optional_yield y);
   int objlock_bin_get_olh(const DoutPrefixProvider *dpp,
                           const RGWBucketInfo& bucket_info, const rgw_obj& obj,
                           std::optional<rgw::objlock_bin::OlhView>* view,

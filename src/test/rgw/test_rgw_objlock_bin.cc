@@ -5,6 +5,7 @@
 #include "rgw_xml.h"
 #include <gtest/gtest.h>
 #include <chrono>
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -280,4 +281,106 @@ TEST(ObjlockBin, VersionCurrencyInstances)
   EXPECT_FALSE(bin::version_currency("v2", &dm_current, true, false).current);
   bin::OlhView gone{false, false, "v2"};
   EXPECT_FALSE(bin::version_currency("v2", &gone, true, false).current);
+}
+
+static const ceph::real_time max_time =
+    ceph::real_time(ceph::timespan(std::numeric_limits<uint64_t>::max()));
+
+TEST(ObjlockBin, DefaultRetentionLimits)
+{
+  EXPECT_FALSE(bin::default_retention_too_long(lock_no_rule()));
+  EXPECT_FALSE(bin::default_retention_too_long(lock_days(1)));
+  EXPECT_FALSE(bin::default_retention_too_long(lock_days(36500)));
+  EXPECT_TRUE(bin::default_retention_too_long(lock_days(36501)));
+  EXPECT_TRUE(bin::default_retention_too_long(lock_days(213504)));
+  EXPECT_TRUE(bin::default_retention_too_long(lock_days(250000)));
+  EXPECT_FALSE(bin::default_retention_too_long(lock_years(100)));
+  EXPECT_TRUE(bin::default_retention_too_long(lock_years(101)));
+  EXPECT_TRUE(bin::default_retention_too_long(lock_years(600)));
+}
+
+TEST(ObjlockBin, LockConfigTooLongRefusedForEveryone)
+{
+  // the first rule of a bucket, by the owner and by the operator
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(
+      lock_no_rule(), lock_days(250000), false));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(
+      lock_no_rule(), lock_years(600), true));
+  EXPECT_EQ(nullptr, bin::lock_config_change_refused(
+      lock_no_rule(), lock_days(36500), false));
+  // the operator raising past the limit (213504 days wrapped to 25 minutes)
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(
+      lock_days(1, "COMPLIANCE"), lock_days(213504, "COMPLIANCE"), true));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(
+      lock_days(1, "COMPLIANCE"), lock_years(101), true));
+  EXPECT_EQ(nullptr, bin::lock_config_change_refused(
+      lock_days(1, "COMPLIANCE"), lock_days(36500, "COMPLIANCE"), true));
+  EXPECT_EQ(nullptr, bin::lock_config_change_refused(
+      lock_days(1, "COMPLIANCE"), lock_years(100), true));
+}
+
+TEST(ObjlockBin, DefaultUntilMatchesStockInRange)
+{
+  for (int d : {1, 30, 365, 36500}) {
+    auto l = lock_days(d);
+    EXPECT_EQ(l.get_lock_until_date(now), bin::default_until(l, now)) << d;
+  }
+  for (int y : {1, 7, 100}) {
+    auto l = lock_years(y);
+    EXPECT_EQ(l.get_lock_until_date(now), bin::default_until(l, now)) << y;
+  }
+  EXPECT_EQ(ceph::real_time(), bin::default_until(lock_no_rule(), now));
+}
+
+TEST(ObjlockBin, DefaultUntilSaturatesInsteadOfWrapping)
+{
+  // a rule longer than the limits, written before they existed: the stock
+  // date wraps around (213504 days ends about 25 minutes from now)
+  for (auto l : {lock_days(213504), lock_days(250000), lock_years(600),
+                 lock_years(1000000)}) {
+    const auto until = bin::default_until(l, now);
+    EXPECT_GT(until, now + std::chrono::days(36500));
+    EXPECT_EQ(max_time, until);
+    auto r = bin::retention_when_noncurrent(l, nullptr, now, slack);
+    ASSERT_TRUE(r);
+    EXPECT_EQ(max_time, r->get_retain_until_date());
+    // a client date up to it is allowed, and the slack doesn't wrap either
+    EXPECT_TRUE(bin::retention_within_default(l, now + std::chrono::days(36500),
+                                              now, slack));
+  }
+}
+
+TEST(ObjlockBin, NoncurrentSlackDoesNotWrap)
+{
+  // an existing lock at the largest date: + slack must not wrap to 1970
+  RGWObjectRetention at_max("COMPLIANCE", max_time);
+  EXPECT_FALSE(bin::retention_when_noncurrent(lock_years(100), &at_max, now, slack));
+  EXPECT_FALSE(bin::retention_when_noncurrent(lock_days(250000), &at_max, now, slack));
+}
+
+TEST(ObjlockBin, ComplianceLocked)
+{
+  EXPECT_FALSE(bin::compliance_locked(nullptr, now));
+  RGWObjectRetention c_future("COMPLIANCE", now + 1h);
+  RGWObjectRetention c_past("COMPLIANCE", now - 1h);
+  RGWObjectRetention g_future("GOVERNANCE", now + 1h);
+  EXPECT_TRUE(bin::compliance_locked(&c_future, now));
+  EXPECT_FALSE(bin::compliance_locked(&c_past, now));
+  // GOVERNANCE may be bypassed; that is checked in rgw_op
+  EXPECT_FALSE(bin::compliance_locked(&g_future, now));
+}
+
+TEST(ObjlockBin, ExpiryBlocked)
+{
+  EXPECT_FALSE(bin::expiry_blocked(nullptr, nullptr, now));
+  RGWObjectRetention c_future("COMPLIANCE", now + 1h);
+  RGWObjectRetention c_past("COMPLIANCE", now - 1h);
+  RGWObjectRetention g_future("GOVERNANCE", now + 1h);
+  EXPECT_TRUE(bin::expiry_blocked(&c_future, nullptr, now));
+  EXPECT_TRUE(bin::expiry_blocked(&g_future, nullptr, now));
+  EXPECT_FALSE(bin::expiry_blocked(&c_past, nullptr, now));
+  RGWObjectLegalHold on("ON"), off("OFF");
+  EXPECT_TRUE(bin::expiry_blocked(nullptr, &on, now));
+  EXPECT_TRUE(bin::expiry_blocked(&c_past, &on, now));
+  EXPECT_FALSE(bin::expiry_blocked(nullptr, &off, now));
 }
