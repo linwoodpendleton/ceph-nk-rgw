@@ -1498,6 +1498,35 @@ int restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
 			  rgw_zone_set *zones_trace = nullptr,
 			  bool log_op = true, const bool force = false, const bool skip_olh_obj_update = false);
 
+  /* Recycle-bin lock for object lock buckets (see rgw_rados.cc). In a
+   * bucket with object lock enabled and a default retention rule of N
+   * days, a version that stops being the current version gets a
+   * COMPLIANCE retention of at least now + N before that happens. */
+  static bool objlock_bin_active(const RGWBucketInfo& bucket_info);
+  int objlock_bin_extend(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx,
+                         RGWBucketInfo& bucket_info, const rgw_obj& version_obj,
+                         optional_yield y);
+  int objlock_bin_protect_current(const DoutPrefixProvider *dpp,
+                                  RGWObjectCtx& obj_ctx,
+                                  RGWBucketInfo& bucket_info,
+                                  const RGWObjState* current_state,
+                                  const rgw_obj& new_obj,
+                                  std::optional<uint64_t> olh_epoch,
+                                  bool* promotes,
+                                  std::string* extended_instance,
+                                  optional_yield y);
+  int objlock_bin_entry_below(const DoutPrefixProvider *dpp,
+                              RGWBucketInfo& bucket_info, int shard_id,
+                              const rgw_obj& obj,
+                              std::optional<rgw_bucket_dir_entry>* below,
+                              optional_yield y);
+  void objlock_bin_sweep_below(const DoutPrefixProvider *dpp,
+                               RGWObjectCtx& obj_ctx,
+                               RGWBucketInfo& bucket_info, int shard_id,
+                               const rgw_obj& new_obj,
+                               const std::string& extended_instance,
+                               optional_yield y);
+
   void check_pending_olh_entries(const DoutPrefixProvider *dpp, std::map<std::string, bufferlist>& pending_entries, std::map<std::string, bufferlist> *rm_pending_entries);
   int remove_olh_pending_entries(const DoutPrefixProvider *dpp, const RGWBucketInfo& bucket_info, RGWObjState& state, const rgw_obj& olh_obj, std::map<std::string, bufferlist>& pending_attrs, optional_yield y);
   int follow_olh(const DoutPrefixProvider *dpp, RGWBucketInfo& bucket_info, RGWObjectCtx& ctx, RGWObjState *state, const rgw_obj& olh_obj, rgw_obj *target, optional_yield y);

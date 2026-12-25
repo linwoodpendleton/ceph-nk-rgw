@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include "common/ceph_time.h"
 #include "common/iso_8601.h"
@@ -228,3 +229,34 @@ public:
   bool is_enabled() const;
 };
 WRITE_CLASS_ENCODER(RGWObjectLegalHold)
+
+/*
+ * Object lock recycle bin: in a bucket with object lock enabled and a default
+ * retention rule, a version that stops being current is locked COMPLIANCE
+ * until at least now + the default retention period (see
+ * RGWRados::objlock_bin_active()). These are the decisions, kept free of I/O
+ * so they can be unit tested.
+ */
+namespace rgw::objlock_bin {
+
+/* The retention a version needs once it is no longer current, or nullopt if
+ * its existing retention already covers it. `slack` avoids rewriting a lock
+ * that was set moments ago (by a concurrent request). */
+std::optional<RGWObjectRetention>
+retention_when_noncurrent(const RGWObjectLock& lock,
+                          const RGWObjectRetention* existing,
+                          ceph::real_time now, ceph::timespan slack);
+
+/* Would replacing the bucket's object lock configuration `cur` by `next`
+ * lower or remove its default retention? */
+bool lowers_default_retention(const RGWObjectLock& cur,
+                              const RGWObjectLock& next,
+                              ceph::real_time now);
+
+/* May a client set a retention ending at `until`? Not later than
+ * now + default retention (+ slack for client clock skew); anything goes
+ * if the bucket has no default retention. */
+bool retention_within_default(const RGWObjectLock& lock, ceph::real_time until,
+                              ceph::real_time now, ceph::timespan slack);
+
+} // namespace rgw::objlock_bin

@@ -3295,6 +3295,24 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
   if (r < 0) {
     return r;
   }
+
+  /* object lock recycle bin: lock the version this write is about to make
+   * noncurrent before anything is written (see objlock_bin_protect_current) */
+  bool bin_promotes = false;
+  std::string bin_extended;
+  if (meta.olh_epoch && !obj.key.instance.empty() &&
+      RGWRados::objlock_bin_active(target->get_bucket_info())) {
+    r = store->objlock_bin_protect_current(rctx.dpp, target->get_ctx(),
+                                           target->get_bucket_info(),
+                                           current_state, obj, meta.olh_epoch,
+                                           &bin_promotes, &bin_extended,
+                                           rctx.y);
+    current_state = nullptr; /* may have been invalidated */
+    if (r < 0) {
+      return r;
+    }
+  }
+
   bool guard = ((target->manifest) || (target->state->obj_tag.length() != 0)) && (!target->state->fake_tag);
   bool set_attr_id_tag = guard && target->obj.key.instance.empty() && (meta.if_nomatch == nullptr || meta.if_nomatch != "*"sv);
   r = target->prepare_atomic_modification(rctx.dpp, op, reset_obj, ptag, meta.modify_tail, set_attr_id_tag, rctx.y);
@@ -3492,6 +3510,14 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     r = store->set_olh(rctx.dpp, target->get_ctx(), target->get_bucket_info(), obj, false, NULL, *meta.olh_epoch, real_time(), false, rctx.y, meta.zones_trace, add_log);
     if (r < 0) {
       return r;
+    }
+    if (bin_promotes) {
+      BucketShard *bs = nullptr;
+      if (target->get_bucket_shard(&bs, rctx.dpp, rctx.y) >= 0) {
+        store->objlock_bin_sweep_below(rctx.dpp, target->get_ctx(),
+                                       target->get_bucket_info(), bs->shard_id,
+                                       obj, bin_extended, rctx.y);
+      }
     }
   }
 
@@ -6508,11 +6534,35 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
         return r;
       }
 
+      /* object lock recycle bin: lock the version the delete marker is
+       * about to hide (see objlock_bin_protect_current) */
+      bool bin_promotes = false;
+      std::string bin_extended;
+      if (RGWRados::objlock_bin_active(target->get_bucket_info())) {
+        r = store->objlock_bin_protect_current(dpp, target->get_ctx(),
+                                               target->get_bucket_info(),
+                                               current_state, marker,
+                                               std::optional<uint64_t>(params.olh_epoch),
+                                               &bin_promotes, &bin_extended, y);
+        current_state = nullptr; /* may have been invalidated */
+        if (r < 0) {
+          return r;
+        }
+      }
+
       r = store->set_olh(dpp, target->get_ctx(), target->get_bucket_info(), marker, true,
                              &meta, params.olh_epoch, params.unmod_since, params.high_precision_time,
                              y, params.zones_trace, add_log, skip_olh_obj_update);
       if (r < 0) {
         return r;
+      }
+      if (bin_promotes) {
+        BucketShard *bs = nullptr;
+        if (target->get_bucket_shard(&bs, dpp, y) >= 0) {
+          store->objlock_bin_sweep_below(dpp, target->get_ctx(),
+                                         target->get_bucket_info(),
+                                         bs->shard_id, marker, bin_extended, y);
+        }
       }
     } else {
       rgw_bucket_dir_entry dirent;
@@ -6550,6 +6600,42 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
                            << ", Last-Modified: " << ctime << ", with high_precision_time:" << params.high_precision_time << dendl;
         if (ctime != last_mod_time) {
           return -ERR_PRECONDITION_FAILED;
+        }
+      }
+
+      /* object lock recycle bin: deleting the current version by versionId
+       * locks it and is refused like any locked version; deleting the
+       * current delete marker first locks the version it uncovers */
+      if (RGWRados::objlock_bin_active(target->get_bucket_info()) && !force &&
+          dirent.is_current()) {
+        if (!dirent.is_delete_marker()) {
+          r = store->objlock_bin_extend(dpp, target->get_ctx(),
+                                        target->get_bucket_info(), obj, y);
+          if (r < 0) {
+            return r;
+          }
+          ldpp_dout(dpp, 5) << "objlock bin: refusing to delete current version "
+              << obj << dendl;
+          return -EACCES;
+        }
+        BucketShard *bs = nullptr;
+        r = target->get_bucket_shard(&bs, dpp, y);
+        if (r < 0) {
+          return r;
+        }
+        std::optional<rgw_bucket_dir_entry> below;
+        r = store->objlock_bin_entry_below(dpp, target->get_bucket_info(),
+                                           bs->shard_id, obj, &below, y);
+        if (r < 0) {
+          return r;
+        }
+        if (below && !below->is_delete_marker()) {
+          rgw_obj uncovered(obj.bucket, rgw_obj_key(below->key));
+          r = store->objlock_bin_extend(dpp, target->get_ctx(),
+                                        target->get_bucket_info(), uncovered, y);
+          if (r < 0) {
+            return r;
+          }
         }
       }
 
@@ -9505,6 +9591,269 @@ int RGWRados::set_olh(const DoutPrefixProvider *dpp, RGWObjectCtx& obj_ctx,
   }
 
   return 0;
+}
+
+/*
+ * Recycle-bin lock for object lock buckets.
+ *
+ * In a bucket with object lock enabled and a default retention rule
+ * (N days or years), every version that stops being the current version
+ * gets a COMPLIANCE retention of at least now + N. That turns the
+ * noncurrent versions into a recycle bin that nobody can empty for N days
+ * after a delete or an overwrite, whatever deleted or overwrote the
+ * object: S3 or Swift DELETE (delete marker), PUT, COPY, POST, complete
+ * multipart, multi-object delete of plain keys, or a lifecycle rule that
+ * expires current versions. Noncurrent versions whose retention has run
+ * out are deleted as before (lifecycle NoncurrentVersionExpiration or an
+ * explicit DELETE ?versionId), so cleanup of the bin keeps working.
+ *
+ * Ordering: the retention is written to the version that is current
+ * *before* the new version or delete marker is linked into the bucket
+ * index; a failure to write it fails the request before anything else
+ * changes. If the retention write succeeds and the request then fails, the
+ * version stays current with a longer lock, which is harmless: deleting the
+ * current version by versionId is refused in these buckets anyway (see
+ * RGWRados::Object::Delete::delete_obj()).
+ *
+ * Races: the current version is read before the link and the bucket index
+ * decides the order of concurrent links. A version linked by a concurrent
+ * request between our read and our link is displaced by us without having
+ * been extended. After our link we therefore also extend the entry directly
+ * below ours in the version listing (objlock_bin_sweep_below()); every
+ * displaced version is the entry directly below its successor, so each one
+ * is covered either before or right after the link. Removing a current delete
+ * marker makes the version below it current again; it is extended before the
+ * marker is removed, so an old version whose lock has run out is never
+ * exposed to the window between a concurrent link and the sweep.
+ */
+static constexpr auto objlock_bin_slack = std::chrono::seconds(60);
+
+static bool objlock_bin_same_instance(const std::string& a, const std::string& b)
+{
+  auto norm = [](const std::string& i) -> const std::string& {
+    static const std::string empty;
+    return (i == "null") ? empty : i;
+  };
+  return norm(a) == norm(b);
+}
+
+bool RGWRados::objlock_bin_active(const RGWBucketInfo& bucket_info)
+{
+  return bucket_info.obj_lock_enabled() &&
+         bucket_info.obj_lock.has_rule() &&
+         bucket_info.versioning_enabled();
+}
+
+int RGWRados::objlock_bin_extend(const DoutPrefixProvider *dpp,
+                                 RGWObjectCtx& obj_ctx,
+                                 RGWBucketInfo& bucket_info,
+                                 const rgw_obj& src_obj,
+                                 optional_yield y)
+{
+  /* the null version lives in the head object of the key */
+  rgw_obj version_obj = src_obj;
+  if (version_obj.key.instance == "null") {
+    version_obj.key.instance.clear();
+  }
+  constexpr int max_attempts = 5;
+  int r = 0;
+  for (int i = 0; i < max_attempts; i++) {
+    obj_ctx.invalidate(version_obj);
+    RGWObjState *state = nullptr;
+    RGWObjManifest *manifest = nullptr;
+    r = get_obj_state(dpp, &obj_ctx, bucket_info, version_obj, &state,
+                      &manifest, false, y);
+    if (r == -ENOENT) {
+      return 0;
+    }
+    if (r < 0) {
+      break;
+    }
+    if (!state->exists || (state->is_olh && !manifest)) {
+      /* gone, a delete marker, or an olh head without null version data:
+       * nothing to protect */
+      return 0;
+    }
+
+    std::optional<RGWObjectRetention> old;
+    if (auto it = state->attrset.find(RGW_ATTR_OBJECT_RETENTION);
+        it != state->attrset.end()) {
+      old.emplace();
+      try {
+        auto bi = it->second.cbegin();
+        old->decode(bi);
+      } catch (buffer::error&) {
+        ldpp_dout(dpp, 0) << "ERROR: objlock bin: failed to decode "
+            "retention of " << version_obj << dendl;
+        return -EIO;
+      }
+    }
+    auto next = rgw::objlock_bin::retention_when_noncurrent(
+        bucket_info.obj_lock, old ? &*old : nullptr, ceph::real_clock::now(),
+        objlock_bin_slack);
+    if (!next) {
+      return 0;
+    }
+    const RGWObjectRetention& retention = *next;
+    const ceph::real_time until = retention.get_retain_until_date();
+    bufferlist bl;
+    retention.encode(bl);
+    std::map<std::string, bufferlist> attrs;
+    attrs[RGW_ATTR_OBJECT_RETENTION] = std::move(bl);
+
+    obj_ctx.set_atomic(version_obj, true);
+    const bool log_op = svc.zone->need_to_log_data();
+    /* keep the mtime: it is when this version was written, and lifecycle
+     * uses it as the noncurrent time of the version below. +1ns lets
+     * multisite sync pick up the changed attribute (as set_obj_attrs()) */
+    const ceph::real_time mtime =
+      log_op ? state->mtime + std::chrono::nanoseconds(1) : state->mtime;
+    r = set_attrs(dpp, &obj_ctx, bucket_info, version_obj, attrs, nullptr,
+                  y, log_op, mtime);
+    obj_ctx.invalidate(version_obj);
+    if (r == -ECANCELED) {
+      continue; /* raced with another change of this version, reload */
+    }
+    if (r == -ENOENT || r == -ENODATA) {
+      return 0;
+    }
+    if (r >= 0) {
+      ldpp_dout(dpp, 10) << "objlock bin: " << version_obj
+          << " retention COMPLIANCE until " << until << dendl;
+    }
+    break;
+  }
+  if (r < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: objlock bin: failed to extend retention of "
+        << version_obj << " r=" << r << dendl;
+  }
+  return r;
+}
+
+int RGWRados::objlock_bin_protect_current(const DoutPrefixProvider *dpp,
+                                          RGWObjectCtx& obj_ctx,
+                                          RGWBucketInfo& bucket_info,
+                                          const RGWObjState* current_state,
+                                          const rgw_obj& new_obj,
+                                          std::optional<uint64_t> olh_epoch,
+                                          bool* promotes,
+                                          std::string* extended_instance,
+                                          optional_yield y)
+{
+  *promotes = false;
+  extended_instance->clear();
+  if (!objlock_bin_active(bucket_info)) {
+    return 0;
+  }
+  /* no current version (none yet, or a delete marker) */
+  const bool have_current = current_state && current_state->exists &&
+                            !current_state->is_olh;
+  if (have_current &&
+      objlock_bin_same_instance(current_state->obj.key.instance,
+                                new_obj.key.instance)) {
+    return 0; /* rewrite of the current version (transition, restore, ...) */
+  }
+  if (olh_epoch && *olh_epoch > 0) {
+    /* an explicit epoch (multisite sync, transition or restore of an older
+     * version) makes the new entry current only if it is newer than the
+     * current one, as in cls_rgw link_olh */
+    rgw_obj olh_obj = new_obj;
+    olh_obj.key.instance.clear();
+    rgw_bucket_olh_entry olh;
+    int r = bi_get_olh(dpp, bucket_info, olh_obj, &olh, y);
+    if (r < 0 && r != -ENOENT) {
+      return r;
+    }
+    if (r == 0 && *olh_epoch <= olh.epoch) {
+      return 0;
+    }
+  }
+  *promotes = true;
+  if (!have_current) {
+    return 0;
+  }
+  const rgw_obj current = current_state->obj;
+  int r = objlock_bin_extend(dpp, obj_ctx, bucket_info, current, y);
+  if (r < 0) {
+    return r;
+  }
+  *extended_instance = current.key.instance;
+  return 0;
+}
+
+int RGWRados::objlock_bin_entry_below(const DoutPrefixProvider *dpp,
+                                      RGWBucketInfo& bucket_info,
+                                      int shard_id, const rgw_obj& obj,
+                                      std::optional<rgw_bucket_dir_entry>* below,
+                                      optional_yield y)
+{
+  below->reset();
+  rgw_obj_index_key ikey;
+  obj.key.get_index_key(&ikey);
+
+  /* versions of one key are listed newest first (descending epoch) and
+   * live in one index shard; the entry we look for was linked moments
+   * ago, so it is near the top */
+  constexpr uint32_t max_entries = 64;
+  ent_map_t m;
+  bool is_truncated = false;
+  bool cls_filtered = false;
+  rgw_obj_index_key last_entry;
+  int r = cls_bucket_list_ordered(dpp, bucket_info,
+                                  bucket_info.layout.current_index, shard_id,
+                                  rgw_obj_index_key(), ikey.name, "",
+                                  max_entries, true, 0, m, &is_truncated,
+                                  &cls_filtered, &last_entry, y);
+  if (r < 0) {
+    return r;
+  }
+  bool found = false;
+  for (auto& [k, e] : m) {
+    if (e.key.name != ikey.name) {
+      continue;
+    }
+    if (found) {
+      *below = e;
+      return 0;
+    }
+    if (objlock_bin_same_instance(e.key.instance, ikey.instance)) {
+      found = true;
+    }
+  }
+  if (!found) {
+    ldpp_dout(dpp, 5) << "objlock bin: " << obj << " not among the first "
+        << max_entries << " versions, skipping" << dendl;
+  }
+  return 0;
+}
+
+void RGWRados::objlock_bin_sweep_below(const DoutPrefixProvider *dpp,
+                                       RGWObjectCtx& obj_ctx,
+                                       RGWBucketInfo& bucket_info,
+                                       int shard_id, const rgw_obj& new_obj,
+                                       const std::string& extended_instance,
+                                       optional_yield y)
+{
+  if (!objlock_bin_active(bucket_info)) {
+    return;
+  }
+  std::optional<rgw_bucket_dir_entry> below;
+  int r = objlock_bin_entry_below(dpp, bucket_info, shard_id, new_obj,
+                                  &below, y);
+  if (r < 0) {
+    ldpp_dout(dpp, 0) << "ERROR: objlock bin: listing versions below "
+        << new_obj << " failed r=" << r << dendl;
+    return;
+  }
+  if (!below || below->is_delete_marker() ||
+      objlock_bin_same_instance(below->key.instance, extended_instance)) {
+    return;
+  }
+  rgw_obj displaced(bucket_info.bucket, rgw_obj_key(below->key));
+  ldpp_dout(dpp, 5) << "objlock bin: " << new_obj << " displaced "
+      << displaced << " linked by a concurrent request" << dendl;
+  /* the state change is already committed; a failure is only logged */
+  (void) objlock_bin_extend(dpp, obj_ctx, bucket_info, displaced, y);
 }
 
 int RGWRados::unlink_obj_instance(const DoutPrefixProvider* dpp,

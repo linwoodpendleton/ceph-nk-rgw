@@ -139,3 +139,49 @@ void RGWObjectLegalHold::dump_xml(Formatter *f) const {
 bool RGWObjectLegalHold::is_enabled() const {
   return status.compare("ON") == 0;
 }
+
+namespace rgw::objlock_bin {
+
+std::optional<RGWObjectRetention>
+retention_when_noncurrent(const RGWObjectLock& lock,
+                          const RGWObjectRetention* existing,
+                          ceph::real_time now, ceph::timespan slack)
+{
+  if (!lock.has_rule()) {
+    return std::nullopt;
+  }
+  const ceph::real_time target = lock.get_lock_until_date(now);
+  ceph::real_time until = target;
+  if (existing) {
+    if (existing->get_mode() == "COMPLIANCE" &&
+        existing->get_retain_until_date() + slack >= target) {
+      return std::nullopt;
+    }
+    until = std::max(until, existing->get_retain_until_date());
+  }
+  return RGWObjectRetention("COMPLIANCE", until);
+}
+
+bool lowers_default_retention(const RGWObjectLock& cur,
+                              const RGWObjectLock& next,
+                              ceph::real_time now)
+{
+  if (!cur.has_rule()) {
+    return false;
+  }
+  if (!next.has_rule()) {
+    return true;
+  }
+  return next.get_lock_until_date(now) < cur.get_lock_until_date(now);
+}
+
+bool retention_within_default(const RGWObjectLock& lock, ceph::real_time until,
+                              ceph::real_time now, ceph::timespan slack)
+{
+  if (!lock.has_rule()) {
+    return true;
+  }
+  return until <= lock.get_lock_until_date(now) + slack;
+}
+
+} // namespace rgw::objlock_bin
