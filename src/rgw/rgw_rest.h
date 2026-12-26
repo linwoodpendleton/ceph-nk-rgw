@@ -648,6 +648,13 @@ public:
   bool get_logging() const {
     return should_log;
   }
+
+  /* object lock recycle bin (NK): is `m` this manager or below it? */
+  bool in_subtree(const RGWRESTMgr* m) const;
+  /* object lock recycle bin (NK): if `m` is this manager or below it, the
+   * top-level resource (without the leading '/') it is under ("" for this
+   * manager itself or its default manager); false if it is not. */
+  bool find_resource_of(const RGWRESTMgr* m, std::string* resource) const;
 };
 
 class RGWLibIO;
@@ -657,6 +664,7 @@ class RGWREST {
   using x_header = basic_sstring<char, uint16_t, 32>;
   boost::container::flat_set<x_header> x_headers;
   RGWRESTMgr mgr;
+  RGWRESTMgr* admin_mgr = nullptr; /* object lock recycle bin (NK) */
 
   static int preprocess(req_state *s, rgw::io::BasicClient* rio);
 public:
@@ -688,6 +696,13 @@ public:
 
   void register_default_mgr(RGWRESTMgr *m) {
     mgr.register_default_mgr(m);
+  }
+
+  /* object lock recycle bin (NK): the admin API's manager (registered at
+   * rgw_admin_entry); requests below it go through the allowlist,
+   * rgw::objlock_bin::admin_rest_refused() */
+  void set_admin_mgr(RGWRESTMgr *m) {
+    admin_mgr = m;
   }
 
   void register_x_headers(const std::string& headers);

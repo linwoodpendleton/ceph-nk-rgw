@@ -28,6 +28,8 @@
 #include "rgw_client_io.h"
 #include "rgw_resolve.h"
 #include "rgw_sal_rados.h"
+#include "rgw_object_lock.h"
+#include "services/svc_zone.h"
 
 #include "rgw_ratelimit.h"
 #include <numeric>
@@ -1988,6 +1990,35 @@ void RGWRESTMgr::register_default_mgr(RGWRESTMgr *mgr)
   default_mgr = mgr;
 }
 
+bool RGWRESTMgr::in_subtree(const RGWRESTMgr* m) const
+{
+  if (m == this) {
+    return true;
+  }
+  for (const auto& [name, child] : resource_mgrs) {
+    if (child && child->in_subtree(m)) {
+      return true;
+    }
+  }
+  return default_mgr && default_mgr->in_subtree(m);
+}
+
+bool RGWRESTMgr::find_resource_of(const RGWRESTMgr* m,
+                                  std::string* resource) const
+{
+  resource->clear();
+  if (m == this) {
+    return true;
+  }
+  for (const auto& [name, child] : resource_mgrs) {
+    if (child && child->in_subtree(m)) {
+      *resource = (!name.empty() && name[0] == '/') ? name.substr(1) : name;
+      return true;
+    }
+  }
+  return default_mgr && default_mgr->in_subtree(m);
+}
+
 RGWRESTMgr* RGWRESTMgr::get_resource_mgr(req_state* const s,
                                          const std::string& uri,
                                          std::string* const out_uri)
@@ -2295,6 +2326,45 @@ int RGWREST::preprocess(req_state *s, rgw::io::BasicClient* cio)
   return 0;
 }
 
+/* object lock recycle bin (NK): the method name of `op` as the admin REST
+ * allowlist sees it (the handlers dispatch on s->op) */
+static std::string_view nk_op_name(http_op op)
+{
+  switch (op) {
+  case OP_GET: return "GET";
+  case OP_PUT: return "PUT";
+  case OP_DELETE: return "DELETE";
+  case OP_HEAD: return "HEAD";
+  case OP_POST: return "POST";
+  case OP_COPY: return "COPY";
+  case OP_OPTIONS: return "OPTIONS";
+  default: return "";
+  }
+}
+
+/* object lock recycle bin (NK): does this zone sync with other zones (in its
+ * zonegroup) or other zonegroups (in its period)? Only then are the
+ * multisite sync endpoints of the admin REST API accepted. Not a RADOS
+ * store: no. */
+static bool nk_zone_multisite(rgw::sal::Driver* driver)
+{
+  auto* rados = dynamic_cast<rgw::sal::RadosStore*>(driver);
+  if (!rados || !rados->svc() || !rados->svc()->zone) {
+    return false;
+  }
+  auto* zone = rados->svc()->zone;
+  if (!zone->get_zone_conn_map().empty()) {
+    return true;
+  }
+  const auto& own = zone->get_zonegroup().get_id();
+  for (const auto& [id, conn] : zone->get_zonegroup_conn_map()) {
+    if (id != own) {
+      return true;
+    }
+  }
+  return false;
+}
+
 RGWHandler_REST* RGWREST::get_handler(
   rgw::sal::Driver*  const driver,
   req_state* const s,
@@ -2332,6 +2402,32 @@ RGWHandler_REST* RGWREST::get_handler(
   if (*init_error < 0) {
     m->put_handler(handler);
     return nullptr;
+  }
+
+  /* object lock recycle bin (NK): the admin REST API is an allowlist. Every
+   * request that reaches the daemon is below the cluster root; anything
+   * under the admin resource that is not on the short list of reads (see
+   * rgw::objlock_bin::admin_rest_refused()) is refused here, after the
+   * handler parsed the query string and before anything is authenticated
+   * or executed. radosgw-admin doesn't go through here. */
+  std::string admin_resource;
+  if (admin_mgr && admin_mgr->find_resource_of(m, &admin_resource)) {
+    rgw::objlock_bin::AdminRestView v;
+    v.resource = admin_resource;
+    v.method = nk_op_name(s->op);
+    v.bucket_index = s->info.args.exists("index") ||
+                     s->info.args.sub_resource_exists("index");
+    v.multisite = nk_zone_multisite(driver);
+    if (const char* why = rgw::objlock_bin::admin_rest_refused(
+            v, rgw::objlock_bin::admin_tool())) {
+      ldpp_dout(s, 1) << "NOTICE: admin API request refused: "
+          << (s->info.method ? s->info.method : "?") << " /"
+          << admin_resource << s->relative_uri << ": " << why << dendl;
+      s->err.message = why;
+      m->put_handler(handler);
+      *init_error = -EACCES;
+      return nullptr;
+    }
   }
 
   s->info.init_meta_info(s, &s->has_bad_meta, s->prot_flags);

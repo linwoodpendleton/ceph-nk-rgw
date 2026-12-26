@@ -729,6 +729,19 @@ int RadosBucket::chown(const DoutPrefixProvider* dpp,
                        const rgw_owner& new_owner,
                        const std::string& new_owner_name,
                        optional_yield y) {
+  /* object lock recycle bin: in the daemon an object lock bucket never
+   * changes its owner (every path that does comes through here: admin REST
+   * link, /admin/user account-id -> adopt_user_buckets(), ...); a new owner
+   * takes it away from its tenant. radosgw-admin, the cluster root's tool,
+   * may. Checked before anything is unlinked. */
+  if (const char* why = rgw::objlock_bin::bucket_chown_refused(
+          info.obj_lock_enabled() || attrs.count(RGW_ATTR_OBJECT_LOCK) > 0,
+          rgw::objlock_bin::admin_tool())) {
+    ldpp_dout(dpp, 0) << "ERROR: bucket " << info.bucket << ": " << why
+        << dendl;
+    return -EACCES;
+  }
+
   // unlink from the owner, but don't update the entrypoint until link()
   int r = this->unlink(dpp, info.owner, y, false);
   if (r < 0) {

@@ -332,6 +332,51 @@ const char* metadata_rest_change_refused(std::string_view type,
     return "bucket entry points and bucket instances can't be changed or "
            "removed through the metadata API";
   }
+  return "metadata can't be changed or removed through the admin API; the "
+         "cluster root uses radosgw-admin";
+}
+
+const char* admin_rest_refused(const AdminRestView& v, bool admin_tool)
+{
+  if (admin_tool) {
+    return nullptr;
+  }
+  const bool get = (v.method == "GET");
+  const auto& r = v.resource;
+
+  /* reads, any zone */
+  if (get && (r == "info" || r == "usage" || r == "account" ||
+              r == "ratelimit" || r == "user" || r == "metadata")) {
+    return nullptr;
+  }
+  if (get && r == "bucket") {
+    if (v.bucket_index) {
+      return "bucket index checks and fixes are not accepted through the "
+             "admin API; the cluster root uses radosgw-admin";
+    }
+    return nullptr;
+  }
+
+  /* multisite sync endpoints */
+  if (r == "log" || r == "config" || r == "realm") {
+    if (!v.multisite) {
+      return "multisite sync endpoints are refused: this zone is not part "
+             "of a multisite configuration";
+    }
+    if (get || (r == "log" && v.method == "POST")) {
+      return nullptr;
+    }
+  }
+
+  return "the admin API only accepts reads; changes are made by the cluster "
+         "root with radosgw-admin";
+}
+
+const char* bucket_chown_refused(bool obj_lock_enabled, bool admin_tool)
+{
+  if (obj_lock_enabled && !admin_tool) {
+    return "object lock buckets can't change their owner";
+  }
   return nullptr;
 }
 

@@ -368,6 +368,8 @@ void rgw::AppMain::cond_init_apis()
       /* Register driver-specific admin APIs */
       env.driver->register_admin_apis(admin_resource);
       rest.register_resource(g_conf()->rgw_admin_entry, admin_resource);
+      /* object lock recycle bin (NK): admin REST allowlist */
+      rest.set_admin_mgr(admin_resource);
     }
 
     if (apis_map.count("zero")) {

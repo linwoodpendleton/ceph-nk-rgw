@@ -249,15 +249,82 @@ TEST(ObjlockBin, MetadataRestBucketTypesRefused)
   // DELETE, admin / caps / system keys alike
   EXPECT_NE(nullptr, bin::metadata_rest_change_refused("bucket", false));
   EXPECT_NE(nullptr, bin::metadata_rest_change_refused("bucket.instance", false));
-  // other metadata types: as upstream
-  for (auto t : {"user", "roles", "topic", "account", "group", "otp", ""}) {
-    EXPECT_EQ(nullptr, bin::metadata_rest_change_refused(t, false)) << t;
+  // every other type too (review 8083755687: DELETE user hid the owner's
+  // lock bucket, PUT user / account with account_id re-owned it)
+  for (auto t : {"user", "roles", "topic", "account", "group", "otp", "",
+                 "bucket.instance2", "USER", "otp:x"}) {
+    EXPECT_NE(nullptr, bin::metadata_rest_change_refused(t, false)) << t;
   }
-  // no prefix / suffix tricks: only the exact type names exist
-  EXPECT_EQ(nullptr, bin::metadata_rest_change_refused("bucket.instance2", false));
   // radosgw-admin metadata put / rm: the cluster root's tool may
-  EXPECT_EQ(nullptr, bin::metadata_rest_change_refused("bucket", true));
-  EXPECT_EQ(nullptr, bin::metadata_rest_change_refused("bucket.instance", true));
+  for (auto t : {"bucket", "bucket.instance", "user", "account", "roles"}) {
+    EXPECT_EQ(nullptr, bin::metadata_rest_change_refused(t, true)) << t;
+  }
+}
+
+TEST(ObjlockBin, AdminRestAllowlist)
+{
+  auto refused = [](std::string_view res, std::string_view method,
+                    bool index = false, bool multisite = false,
+                    bool admin_tool = false) {
+    bin::AdminRestView v;
+    v.resource = res;
+    v.method = method;
+    v.bucket_index = index;
+    v.multisite = multisite;
+    return bin::admin_rest_refused(v, admin_tool) != nullptr;
+  };
+  // the reads, any zone
+  for (auto r : {"info", "usage", "account", "ratelimit", "user", "bucket",
+                 "metadata"}) {
+    EXPECT_FALSE(refused(r, "GET")) << r;
+    EXPECT_FALSE(refused(r, "GET", false, true)) << r;
+  }
+  // GET /admin/bucket?index (check, fix) is not a read
+  EXPECT_TRUE(refused("bucket", "GET", true));
+  EXPECT_TRUE(refused("bucket", "GET", true, true));
+  // every change, every resource, single site and multisite
+  for (auto r : {"info", "usage", "account", "ratelimit", "user", "bucket",
+                 "metadata", "log", "config", "realm", "", "zone", "topic",
+                 "notifications", "Bucket", "bucket/x", "user "}) {
+    for (auto m : {"PUT", "POST", "DELETE", "HEAD", "COPY", "OPTIONS", "",
+                   "get", "PATCH"}) {
+      if (std::string_view(r) == "log" && std::string_view(m) == "POST") {
+        continue; // multisite only, below
+      }
+      EXPECT_TRUE(refused(r, m)) << r << " " << m;
+      EXPECT_TRUE(refused(r, m, false, true)) << r << " " << m;
+    }
+  }
+  // unknown / future resources: refused even for GET
+  for (auto r : {"", "zone", "topic", "notifications", "Bucket", "bucket/x",
+                 "user ", "reshard", "sync"}) {
+    EXPECT_TRUE(refused(r, "GET")) << r;
+    EXPECT_TRUE(refused(r, "GET", false, true)) << r;
+  }
+  // multisite sync endpoints: refused unless the zone is multisite
+  for (auto r : {"log", "config", "realm"}) {
+    EXPECT_TRUE(refused(r, "GET")) << r;
+    EXPECT_FALSE(refused(r, "GET", false, true)) << r;
+  }
+  EXPECT_TRUE(refused("log", "POST"));
+  EXPECT_FALSE(refused("log", "POST", false, true));
+  EXPECT_TRUE(refused("log", "DELETE", false, true));   // log trim
+  EXPECT_TRUE(refused("realm", "POST", false, true));   // period push
+  EXPECT_TRUE(refused("config", "POST", false, true));
+  // radosgw-admin doesn't serve REST, but the decision is the same as
+  // everywhere: the cluster root's tool is never refused
+  EXPECT_FALSE(refused("bucket", "PUT", false, false, true));
+  EXPECT_FALSE(refused("metadata", "DELETE", false, false, true));
+}
+
+TEST(ObjlockBin, BucketChownRefused)
+{
+  // review 8083755687 #2: /admin/user account-id -> adopt_user_buckets()
+  // -> chown() moved a lock bucket to an attacker's account
+  EXPECT_NE(nullptr, bin::bucket_chown_refused(true, false));
+  EXPECT_EQ(nullptr, bin::bucket_chown_refused(false, false));
+  EXPECT_EQ(nullptr, bin::bucket_chown_refused(true, true));
+  EXPECT_EQ(nullptr, bin::bucket_chown_refused(false, true));
 }
 
 TEST(ObjlockBin, BucketLinkRefused)

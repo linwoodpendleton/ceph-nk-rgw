@@ -232,12 +232,15 @@ static bool string_to_sync_type(const string& sync_string,
   return true;
 }
 
-/* object lock recycle bin: the metadata REST API is default-deny for bucket
- * entry points and bucket instances (every bucket, review 8081802518 #1: a
- * PUT of a new instance that shares a lock bucket's bucket_id made an alias
- * without the lock); see rgw::objlock_bin::metadata_rest_change_refused().
- * Multisite metadata sync writes in-process, radosgw-admin metadata put / rm
- * doesn't go through here. */
+/* object lock recycle bin: the metadata REST API refuses every PUT and
+ * DELETE in the daemon (review 8081802518 #1: a PUT of a new instance that
+ * shares a lock bucket's bucket_id made an alias without the lock; review
+ * 8083755687: a DELETE of a lock bucket's owner hid the bucket, a PUT with
+ * account_id gave it to an account); see
+ * rgw::objlock_bin::metadata_rest_change_refused(). The admin REST entry
+ * point already refuses these requests (admin_rest_refused()); this is the
+ * second layer. Multisite metadata sync writes in-process, radosgw-admin
+ * metadata put / rm doesn't go through here. */
 static int objlock_bucket_metadata_check(req_state* s,
                                          rgw::sal::Driver* driver,
                                          const std::string& metadata_key)

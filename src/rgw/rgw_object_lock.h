@@ -354,14 +354,21 @@ const char* remove_bypass_gc_refused(bool obj_lock_enabled, bool admin_tool);
  * (`admin_tool`), the cluster root's tool, is never refused by these.
  *
  * Why a metadata REST API PUT / DELETE of metadata type `type` is refused,
- * or nullptr. The `bucket` (entry point: name -> bucket_id) and
- * `bucket.instance` (bucket info: flags, object lock, index layout, marker)
- * types are refused for every bucket in the daemon: a PUT can point a name
- * at another instance, or create a new instance that shares an existing
- * bucket's index and data (same bucket_id / marker) without the object lock
- * flag; a DELETE hides a bucket. Nothing on an NK cluster uses them (NK runs
- * radosgw-admin; multisite metadata sync writes in-process). Other types
- * (user, roles, topic, account, group, otp) are not refused here. */
+ * or nullptr. Every type is refused in the daemon (the entry point
+ * allowlist, admin_rest_refused(), already refuses these requests; this is
+ * the second layer):
+ * - `bucket` (entry point: name -> bucket_id) and `bucket.instance` (bucket
+ *   info: flags, object lock, index layout, marker): a PUT can point a name
+ *   at another instance, or create a new instance that shares an existing
+ *   bucket's index and data (same bucket_id / marker) without the object
+ *   lock flag; a DELETE hides a bucket;
+ * - `user` and `account` (review 8083755687): a DELETE of a lock bucket's
+ *   owner drops its bucket list (`<uid>.buckets`), so the bucket disappears
+ *   from its tenant; a PUT with account_id moves the owner into an account;
+ * - the other types (roles, topic, group, otp, ...) have no use over the
+ *   network on an NK cluster either.
+ * Nothing on an NK cluster uses them (NK runs radosgw-admin; multisite
+ * metadata sync writes in-process). */
 const char* metadata_rest_change_refused(std::string_view type,
                                          bool admin_tool);
 
@@ -406,6 +413,49 @@ const char* lock_bucket_index_fix_refused(bool obj_lock_enabled, bool fix,
  * in-process) or change zonegroup placement / tiers. NK clusters are single
  * site; the cluster root runs radosgw-admin period commands locally. */
 const char* period_post_refused(bool admin_tool);
+
+/* The admin REST API entry point (RGWREST::get_handler(), every request
+ * whose REST manager is the admin resource or below it, after the handler
+ * parsed the query string and before the request is authenticated) is an
+ * ALLOWLIST: everything that reaches the daemon over the network is below
+ * the cluster root, so a request is refused (403) unless it is on this short
+ * list of reads. Upstream's caps checks still apply to what is allowed.
+ *
+ *   any zone:  GET /admin/info, /admin/usage, /admin/account,
+ *              /admin/ratelimit, /admin/user (info, list, quota),
+ *              /admin/bucket (info, stats, list, policy; not ?index, which
+ *              checks and fixes the bucket index), /admin/metadata (list,
+ *              get, myself)
+ *   multisite: GET /admin/log, /admin/config, /admin/realm (and
+ *   zones only /admin/realm/period), POST /admin/log (mdlog lock / unlock,
+ *              notify); the sync endpoints peer zones call. A zone that is
+ *              not part of a multisite configuration refuses them.
+ *
+ * Everything else (every PUT / POST / DELETE: user create / modify / rm,
+ * keys, caps, quota, link / unlink, bucket rm, ?object, ?sync, ratelimit
+ * and quota set, metadata put / rm, account create / modify / rm, usage
+ * trim, log trim, period push) is refused: NK makes no admin REST calls (it
+ * runs radosgw-admin, the cluster root's tool, which this never refuses).
+ * New upstream resources are refused until they are reviewed. */
+struct AdminRestView {
+  std::string_view resource;  /* top-level resource below /admin ("user",
+                               * "bucket", ...; "" = /admin itself) */
+  std::string_view method;    /* "GET", "PUT", "POST", "DELETE", "HEAD", ... */
+  bool bucket_index = false;  /* /admin/bucket?index (index check / fix) */
+  bool multisite = false;     /* this zone syncs with other zones or
+                               * zonegroups */
+};
+
+/* Why an admin REST request is refused at the entry point, or nullptr. */
+const char* admin_rest_refused(const AdminRestView& v, bool admin_tool);
+
+/* Why RadosBucket::chown() of a bucket is refused, or nullptr. In the daemon
+ * an object lock bucket never changes its owner: every path that does
+ * (/admin/bucket?link, /admin/user with account-id -> adopt_user_buckets(),
+ * a metadata PUT of the owner) goes through chown(), and a new owner takes
+ * the bucket away from its tenant (review 8083755687 #2). radosgw-admin
+ * (`admin_tool`) may. */
+const char* bucket_chown_refused(bool obj_lock_enabled, bool admin_tool);
 
 /* Why a system request that names a bucket instance (rgwx-bucket-instance)
  * is refused, or nullptr. That addresses an instance by bucket_id, not the
