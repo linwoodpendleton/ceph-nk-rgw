@@ -338,6 +338,37 @@ const char* create_lock_bucket_refused(bool obj_lock_enabled,
 void set_admin_tool();
 bool admin_tool();
 
+/* Why removing an object lock bucket with bypass-gc (the admin REST API's
+ * DELETE /admin/bucket?purge-objects&bypass-gc, RadosBucket::
+ * remove_bypass_gc()) is refused, or nullptr. bypass-gc deletes the RADOS
+ * objects of every version directly, never through delete_obj() and so
+ * never through the bin: in the daemon it is refused for every object lock
+ * bucket before anything is deleted. radosgw-admin (`admin_tool`) may. */
+const char* remove_bypass_gc_refused(bool obj_lock_enabled, bool admin_tool);
+
+/* Why moving an object lock bucket to another name or tenant (the admin
+ * REST API's /admin/bucket?link with new-bucket-name or another tenant) is
+ * refused, or nullptr. The move removes the old name's entry point, so the
+ * tenant's bucket is gone under its name and a plain bucket can be created
+ * in its place. Changing only the owner is not refused. radosgw-admin may. */
+const char* lock_bucket_rename_refused(bool obj_lock_enabled,
+                                       bool name_changes, bool admin_tool);
+
+/* Why a metadata REST API request (PUT / DELETE /admin/metadata/bucket or
+ * bucket.instance, admin or system keys) on a bucket entry point or bucket
+ * instance is refused, or nullptr. `current_lock`: the entry point points
+ * to / the instance is an object lock bucket now; `new_lock`: a PUT's entry
+ * point would point to / instance would be an object lock bucket. Deleting
+ * or replacing the entry point hides the bucket (its name can then be
+ * taken by a plain bucket), and the instance JSON can drop the object lock
+ * configuration, so both are refused for object lock buckets; a PUT can't
+ * make an object lock bucket either (only the operator's CreateBucket and
+ * PutBucketObjectLockConfiguration, with their limits, do). Multisite
+ * metadata sync writes in-process, not through this API. radosgw-admin
+ * (`radosgw-admin metadata put / rm`) may. */
+const char* bucket_metadata_change_refused(bool current_lock, bool new_lock,
+                                           bool admin_tool);
+
 /* Instances "" and "null" both name the null version. */
 bool same_instance(std::string_view a, std::string_view b);
 

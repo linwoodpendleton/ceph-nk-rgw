@@ -228,6 +228,45 @@ TEST(ObjlockBin, AdminToolBypassOnlyWhenSet)
   EXPECT_TRUE(bin::admin_tool());
 }
 
+TEST(ObjlockBin, RemoveBypassGcRefusedForLockBuckets)
+{
+  // review 8079600644 #1: DELETE /admin/bucket?purge-objects&bypass-gc
+  // deleted the RADOS objects of locked versions without asking the bin;
+  // in the daemon (admin_tool false) it is refused before anything happens
+  EXPECT_NE(nullptr, bin::remove_bypass_gc_refused(true, false));
+  // radosgw-admin bucket rm --purge-objects --bypass-gc may
+  EXPECT_EQ(nullptr, bin::remove_bypass_gc_refused(true, true));
+  // buckets without object lock: as upstream
+  EXPECT_EQ(nullptr, bin::remove_bypass_gc_refused(false, false));
+  EXPECT_EQ(nullptr, bin::remove_bypass_gc_refused(false, true));
+}
+
+TEST(ObjlockBin, LockBucketRenameRefused)
+{
+  // /admin/bucket?link&new-bucket-name removes the old name's entry point
+  EXPECT_NE(nullptr, bin::lock_bucket_rename_refused(true, true, false));
+  // changing only the owner, radosgw-admin, plain buckets: allowed
+  EXPECT_EQ(nullptr, bin::lock_bucket_rename_refused(true, false, false));
+  EXPECT_EQ(nullptr, bin::lock_bucket_rename_refused(true, true, true));
+  EXPECT_EQ(nullptr, bin::lock_bucket_rename_refused(false, true, false));
+}
+
+TEST(ObjlockBin, BucketMetadataChangeRefused)
+{
+  // review 8079600644 #2: DELETE /admin/metadata/bucket hid a lock bucket,
+  // PUT bucket.instance could drop its object lock configuration
+  EXPECT_NE(nullptr, bin::bucket_metadata_change_refused(true, false, false));
+  EXPECT_NE(nullptr, bin::bucket_metadata_change_refused(true, true, false));
+  // nor can a PUT make (or point a name at) an object lock bucket
+  EXPECT_NE(nullptr, bin::bucket_metadata_change_refused(false, true, false));
+  // plain buckets: as upstream
+  EXPECT_EQ(nullptr, bin::bucket_metadata_change_refused(false, false, false));
+  // radosgw-admin metadata put / rm: the cluster root's tool may
+  EXPECT_EQ(nullptr, bin::bucket_metadata_change_refused(true, false, true));
+  EXPECT_EQ(nullptr, bin::bucket_metadata_change_refused(true, true, true));
+  EXPECT_EQ(nullptr, bin::bucket_metadata_change_refused(false, true, true));
+}
+
 TEST(ObjlockBin, LockConfigSystemMayOnlyRaise)
 {
   const auto cur = lock_days(30, "COMPLIANCE");

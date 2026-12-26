@@ -314,6 +314,38 @@ bool admin_tool()
   return admin_tool_flag.load();
 }
 
+const char* remove_bypass_gc_refused(bool obj_lock_enabled, bool admin_tool)
+{
+  if (obj_lock_enabled && !admin_tool) {
+    return "object lock buckets can't be removed with bypass-gc";
+  }
+  return nullptr;
+}
+
+const char* lock_bucket_rename_refused(bool obj_lock_enabled,
+                                       bool name_changes, bool admin_tool)
+{
+  if (obj_lock_enabled && name_changes && !admin_tool) {
+    return "object lock buckets can't be moved to another name or tenant";
+  }
+  return nullptr;
+}
+
+const char* bucket_metadata_change_refused(bool current_lock, bool new_lock,
+                                           bool admin_tool)
+{
+  if (admin_tool) {
+    return nullptr;
+  }
+  if (current_lock) {
+    return "the metadata of object lock buckets can't be changed or removed";
+  }
+  if (new_lock) {
+    return "object lock buckets can't be made through the metadata API";
+  }
+  return nullptr;
+}
+
 bool same_instance(std::string_view a, std::string_view b)
 {
   auto norm = [](std::string_view i) {

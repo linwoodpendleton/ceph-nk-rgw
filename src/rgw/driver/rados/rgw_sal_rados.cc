@@ -505,6 +505,17 @@ int RadosBucket::remove_bypass_gc(int concurrent_max, bool
   if (ret < 0)
     return ret;
 
+  /* object lock recycle bin: bypass-gc deletes the RADOS objects of every
+   * version below, never through delete_obj() and so never through the
+   * bin; refuse it for object lock buckets before anything is deleted
+   * (radosgw-admin, the cluster root's tool, may) */
+  if (const char* why = rgw::objlock_bin::remove_bypass_gc_refused(
+          info.obj_lock_enabled(), rgw::objlock_bin::admin_tool())) {
+    ldpp_dout(dpp, 0) << "ERROR: bucket " << info.bucket << ": " << why
+        << dendl;
+    return -EACCES;
+  }
+
   const auto& index = info.get_current_index();
   ret = read_stats(dpp, y, index, RGW_NO_SHARD, &bucket_ver, &master_ver, stats, NULL);
   if (ret < 0)

@@ -1247,6 +1247,21 @@ int RGWBucketAdminOp::link(rgw::sal::Driver* driver, RGWBucketAdminOpState& op_s
     }
   }
 
+  /* object lock recycle bin: moving the bucket removes the old name's entry
+   * point, which hides an object lock bucket from its tenant and frees the
+   * name for a plain bucket; radosgw-admin may */
+  {
+    const bool name_changes =
+        loc_bucket->get_key().tenant != old_bucket->get_key().tenant ||
+        loc_bucket->get_key().name != old_bucket->get_key().name;
+    if (const char* why = rgw::objlock_bin::lock_bucket_rename_refused(
+            old_bucket->get_info().obj_lock_enabled(), name_changes,
+            rgw::objlock_bin::admin_tool())) {
+      set_err_msg(err, why);
+      return -EACCES;
+    }
+  }
+
   RGWObjVersionTracker objv_tracker;
   RGWObjVersionTracker old_version = loc_bucket->get_info().objv_tracker;
 
@@ -2970,8 +2985,18 @@ int RGWBucketInstanceMetadataHandler::put_prepare(
     bci.info.bucket.explicit_placement = old_bci->info.bucket.explicit_placement;
     bci.info.placement_rule = old_bci->info.placement_rule;
 
+    /* a PUT /admin/metadata/bucket.instance without a log layout aborted
+     * the daemon on logs.back() below (review 8079600644): refuse it */
+    if (bci.info.layout.logs.empty() &&
+        bci.info.layout.current_index.layout.type == rgw::BucketIndexType::Normal) {
+      ldpp_dout(dpp, 0) << "ERROR: bucket instance " << entry
+          << " has no log layout" << dendl;
+      return -EINVAL;
+    }
+
     //if the bucket is being deleted, create and store a special log type for
     //bucket instance cleanup in multisite setup
+    if (!bci.info.layout.logs.empty()) {
     const auto& log = bci.info.layout.logs.back();
     if (bci.info.bucket_deleted() && log.layout.type != rgw::BucketLogType::Deleted) {
       const auto index_log = bci.info.layout.logs.back();
@@ -2987,6 +3012,7 @@ int RGWBucketInstanceMetadataHandler::put_prepare(
           << index_log.gen << dendl;
           } // datalog error is not fatal
       }
+    }
     }
   }
 

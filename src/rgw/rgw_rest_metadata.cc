@@ -22,6 +22,8 @@
 #include "rgw_client_io.h"
 #include "rgw_mdlog_types.h"
 #include "rgw_sal_rados.h"
+#include "driver/rados/rgw_bucket.h"
+#include "rgw_object_lock.h"
 #include "common/errno.h"
 #include "common/strtol.h"
 #include "rgw/rgw_b64.h"
@@ -231,6 +233,125 @@ static bool string_to_sync_type(const string& sync_string,
   return true;
 }
 
+/* object lock recycle bin: is this bucket instance an object lock bucket? */
+static bool objlock_instance(const RGWBucketInfo& info,
+                             const std::map<std::string, bufferlist>& attrs)
+{
+  return info.obj_lock_enabled() || attrs.count(RGW_ATTR_OBJECT_LOCK) > 0;
+}
+
+/* object lock recycle bin: does the bucket entry point `ep` point to an
+ * object lock bucket? -ENOENT: its instance doesn't exist. */
+static int objlock_entrypoint(const DoutPrefixProvider* dpp,
+                              rgw::sal::Driver* driver,
+                              const RGWBucketEntryPoint& ep,
+                              optional_yield y, bool* locked)
+{
+  if (ep.has_bucket_info) { /* an old entry point that holds the info */
+    *locked = ep.old_bucket_info.obj_lock_enabled();
+    return 0;
+  }
+  if (ep.bucket.bucket_id.empty()) {
+    *locked = false;
+    return -ENOENT;
+  }
+  std::unique_ptr<rgw::sal::Bucket> bucket;
+  int r = driver->load_bucket(dpp, ep.bucket, &bucket, y);
+  if (r < 0) {
+    *locked = false;
+    return r;
+  }
+  *locked = objlock_instance(bucket->get_info(), bucket->get_attrs());
+  return 0;
+}
+
+/* object lock recycle bin: refuse a metadata REST request (PUT with
+ * `new_data`, DELETE with nullptr) on the entry point or instance of an
+ * object lock bucket, and a PUT that would make one; see
+ * rgw::objlock_bin::bucket_metadata_change_refused(). Fails closed: an error
+ * reading the current entry refuses the request. */
+static int objlock_bucket_metadata_check(req_state* s,
+                                         rgw::sal::Driver* driver,
+                                         const std::string& metadata_key,
+                                         bufferlist* new_data)
+{
+  auto mgr = static_cast<rgw::sal::RadosStore*>(driver)->ctl()->meta.mgr;
+  std::string type, entry;
+  mgr->parse_metadata_key(metadata_key, type, entry);
+  const bool is_ep = (type == "bucket");
+  const bool is_instance = (type == "bucket.instance");
+  if (!is_ep && !is_instance) {
+    return 0;
+  }
+  RGWMetadataHandler* handler = mgr->get_handler(type);
+  if (!handler) {
+    return 0; /* the request fails the same way below */
+  }
+
+  bool current_lock = false;
+  RGWMetadataObject* obj = nullptr;
+  int r = handler->get(entry, &obj, s->yield, s);
+  if (r < 0 && r != -ENOENT) {
+    ldpp_dout(s, 0) << "ERROR: can't read " << metadata_key
+        << " for the object lock check: " << cpp_strerror(r) << dendl;
+    return r;
+  }
+  if (r >= 0) {
+    std::unique_ptr<RGWMetadataObject> holder(obj);
+    if (is_instance) {
+      auto& bci = static_cast<RGWBucketInstanceMetadataObject*>(obj)->get_bci();
+      current_lock = objlock_instance(bci.info, bci.attrs);
+    } else {
+      auto& ep = static_cast<RGWBucketEntryMetadataObject*>(obj)->get_ep();
+      r = objlock_entrypoint(s, driver, ep, s->yield, &current_lock);
+      if (r < 0 && r != -ENOENT) {
+        ldpp_dout(s, 0) << "ERROR: can't read the bucket of " << metadata_key
+            << " for the object lock check: " << cpp_strerror(r) << dendl;
+        return r;
+      }
+    }
+  }
+
+  bool new_lock = false;
+  if (new_data) {
+    JSONParser parser;
+    if (!parser.parse(new_data->c_str(), new_data->length())) {
+      return -EINVAL;
+    }
+    JSONObj* jo = parser.find_obj("data");
+    if (!jo) {
+      return -EINVAL;
+    }
+    try {
+      if (is_instance) {
+        RGWBucketCompleteInfo bci;
+        decode_json_obj(bci, jo);
+        new_lock = objlock_instance(bci.info, bci.attrs);
+      } else {
+        RGWBucketEntryPoint ep;
+        decode_json_obj(ep, jo);
+        r = objlock_entrypoint(s, driver, ep, s->yield, &new_lock);
+        if (r < 0 && r != -ENOENT) {
+          ldpp_dout(s, 0) << "ERROR: can't read the bucket the new "
+              << metadata_key << " points to for the object lock check: "
+              << cpp_strerror(r) << dendl;
+          return r;
+        }
+      }
+    } catch (const JSONDecoder::err& e) {
+      return -EINVAL;
+    }
+  }
+
+  if (const char* why = rgw::objlock_bin::bucket_metadata_change_refused(
+          current_lock, new_lock, rgw::objlock_bin::admin_tool())) {
+    ldpp_dout(s, 0) << "ERROR: " << metadata_key << ": " << why << dendl;
+    s->err.message = why;
+    return -EACCES;
+  }
+  return 0;
+}
+
 void RGWOp_Metadata_Put::execute(optional_yield y) {
   bufferlist bl;
   string metadata_key;
@@ -258,6 +379,11 @@ void RGWOp_Metadata_Put::execute(optional_yield y) {
       op_ret = -EINVAL;
       return;
     }
+  }
+
+  op_ret = objlock_bucket_metadata_check(s, driver, metadata_key, &bl);
+  if (op_ret < 0) {
+    return;
   }
 
   op_ret = static_cast<rgw::sal::RadosStore*>(driver)->ctl()->meta.mgr->put(metadata_key, bl, s->yield, s, sync_type,
@@ -291,6 +417,10 @@ void RGWOp_Metadata_Delete::execute(optional_yield y) {
   string metadata_key;
 
   frame_metadata_key(s, metadata_key);
+  op_ret = objlock_bucket_metadata_check(s, driver, metadata_key, nullptr);
+  if (op_ret < 0) {
+    return;
+  }
   op_ret = static_cast<rgw::sal::RadosStore*>(driver)->ctl()->meta.mgr->remove(metadata_key, s->yield, s);
   if (op_ret < 0) {
     ldpp_dout(s, 5) << "ERROR: can't remove key: " << cpp_strerror(op_ret) << dendl;
