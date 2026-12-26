@@ -8,6 +8,7 @@
 #include "rgw_rest_config.h"
 #include "rgw_zone.h"
 #include "rgw_sal_rados.h"
+#include "rgw_object_lock.h"
 
 #include "services/svc_zone.h"
 #include "services/svc_mdlog.h"
@@ -100,6 +101,18 @@ class RGWOp_Period_Post : public RGWOp_Period_Base {
 void RGWOp_Period_Post::execute(optional_yield y)
 {
   auto cct = driver->ctx();
+
+  /* object lock recycle bin: a pushed period can make this zone a non-master
+   * (metadata sync then writes whatever bucket instances a remote "master"
+   * serves) or change placement / tiers; nothing below the cluster root may
+   * do that over the network (radosgw-admin period commands run locally) */
+  if (const char* why = rgw::objlock_bin::period_post_refused(
+          rgw::objlock_bin::admin_tool())) {
+    ldpp_dout(this, 0) << "ERROR: " << why << dendl;
+    error_stream << why << std::endl;
+    op_ret = -EACCES;
+    return;
+  }
 
   // initialize the period without reading from rados
   period.init(this, cct, static_cast<rgw::sal::RadosStore*>(driver)->svc()->sysobj, y, false);

@@ -526,6 +526,16 @@ int rgw_build_bucket_policies(const DoutPrefixProvider *dpp, rgw::sal::Driver* d
   int ret = 0;
 
   string bi = s->info.args.get(RGW_SYS_PARAM_PREFIX "bucket-instance");
+  /* object lock recycle bin: a system request may address a bucket instance
+   * by id only to read it (an instance without the object lock flag that
+   * shares a lock bucket's data would bypass every lock check) */
+  if (const char* why = rgw::objlock_bin::sys_bucket_instance_refused(
+          !bi.empty(), s->op == OP_GET || s->op == OP_HEAD,
+          rgw::objlock_bin::admin_tool())) {
+    ldpp_dout(dpp, 0) << "ERROR: " << why << dendl;
+    s->err.message = why;
+    return -EACCES;
+  }
   if (!bi.empty()) {
     // note: overwrites s->bucket_name, may include a tenant/
     ret = rgw_bucket_parse_bucket_instance(bi, &s->bucket_name, &s->bucket_instance_id, &s->bucket_instance_shard_id);

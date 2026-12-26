@@ -1176,6 +1176,21 @@ int RGWBucketAdminOp::unlink(rgw::sal::Driver* driver, RGWBucketAdminOpState& op
   if (ret < 0)
     return ret;
 
+  /* object lock recycle bin: an unlinked lock bucket disappears from its
+   * tenant's bucket list; radosgw-admin may */
+  {
+    auto* b = op_state.get_bucket();
+    if (const char* why = rgw::objlock_bin::bucket_unlink_refused(
+            b->get_info().obj_lock_enabled() ||
+                b->get_attrs().count(RGW_ATTR_OBJECT_LOCK) > 0,
+            rgw::objlock_bin::admin_tool())) {
+      ldpp_dout(dpp, 0) << "ERROR: bucket unlink " << b->get_key() << ": "
+          << why << dendl;
+      set_err_msg(err, why);
+      return -EACCES;
+    }
+  }
+
   auto* rados = radosdriver->getRados()->get_rados_handle();
   return radosdriver->ctl()->bucket->unlink_bucket(*rados, owner, op_state.get_bucket()->get_info().bucket, y, dpp, true);
 }
@@ -1247,18 +1262,63 @@ int RGWBucketAdminOp::link(rgw::sal::Driver* driver, RGWBucketAdminOpState& op_s
     }
   }
 
-  /* object lock recycle bin: moving the bucket removes the old name's entry
-   * point, which hides an object lock bucket from its tenant and frees the
-   * name for a plain bucket; radosgw-admin may */
-  {
-    const bool name_changes =
+  /* object lock recycle bin: the admin REST API's link is default-deny for
+   * anything that could re-point, alias, move or hide a bucket (review
+   * 8081802518 #2); see rgw::objlock_bin::bucket_link_refused().
+   * radosgw-admin may. Fails closed on read errors. */
+  if (!rgw::objlock_bin::admin_tool()) {
+    rgw::objlock_bin::LinkView v;
+    v.source_lock = old_bucket->get_info().obj_lock_enabled() ||
+        old_bucket->get_attrs().count(RGW_ATTR_OBJECT_LOCK) > 0;
+    v.name_changes =
         loc_bucket->get_key().tenant != old_bucket->get_key().tenant ||
         loc_bucket->get_key().name != old_bucket->get_key().name;
-    if (const char* why = rgw::objlock_bin::lock_bucket_rename_refused(
-            old_bucket->get_info().obj_lock_enabled(), name_changes,
-            rgw::objlock_bin::admin_tool())) {
+
+    /* the entry point of a name: exists?, its bucket_id */
+    auto read_ep = [&](const rgw_bucket& b, bool* exists,
+                       std::string* id) -> int {
+      RGWBucketEntryPoint ep;
+      int r = radosdriver->ctl()->bucket->read_bucket_entrypoint_info(
+          rgw_bucket(b.tenant, b.name), &ep, y, dpp);
+      if (r == -ENOENT) {
+        *exists = false;
+        id->clear();
+        return 0;
+      }
+      if (r < 0) {
+        return r;
+      }
+      *exists = true;
+      *id = ep.has_bucket_info ? ep.old_bucket_info.bucket.bucket_id
+                               : ep.bucket.bucket_id;
+      return 0;
+    };
+
+    bool src_exists = false;
+    std::string src_id;
+    int r = read_ep(old_bucket->get_key(), &src_exists, &src_id);
+    if (r < 0) {
+      set_err_msg(err, "can't read the entry point of the bucket name");
+      return r;
+    }
+    v.source_is_current =
+        src_exists && src_id == old_bucket->get_key().bucket_id;
+
+    std::string dst_id;
+    r = read_ep(loc_bucket->get_key(), &v.target_exists, &dst_id);
+    if (r < 0) {
+      set_err_msg(err, "can't read the entry point of the target bucket name");
+      return r;
+    }
+    v.target_same_id =
+        v.target_exists && dst_id == old_bucket->get_key().bucket_id;
+
+    if (const char* why = rgw::objlock_bin::bucket_link_refused(v, false)) {
+      ldpp_dout(dpp, 0) << "ERROR: bucket link " << old_bucket->get_key()
+          << " -> " << loc_bucket->get_key() << ": " << why << dendl;
       set_err_msg(err, why);
-      return -EACCES;
+      return v.target_exists && !v.source_lock && v.source_is_current
+          ? -EEXIST : -EACCES;
     }
   }
 
@@ -1424,6 +1484,20 @@ int RGWBucketAdminOp::check_index(rgw::sal::Driver* driver,
   ret = bucket.init(driver, op_state, y, dpp);
   if (ret < 0) {
     return ret;
+  }
+
+  /* object lock recycle bin: no index rewrites of lock buckets over the
+   * network; radosgw-admin bucket check --fix may */
+  {
+    auto* b = op_state.get_bucket();
+    if (const char* why = rgw::objlock_bin::lock_bucket_index_fix_refused(
+            b->get_info().obj_lock_enabled() ||
+                b->get_attrs().count(RGW_ATTR_OBJECT_LOCK) > 0,
+            op_state.will_fix_index(), rgw::objlock_bin::admin_tool())) {
+      ldpp_dout(dpp, 0) << "ERROR: bucket check " << b->get_key() << ": "
+          << why << dendl;
+      return -EACCES;
+    }
   }
 
   Formatter *formatter = flusher.get_formatter();

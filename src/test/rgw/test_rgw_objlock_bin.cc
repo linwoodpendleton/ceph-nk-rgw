@@ -241,30 +241,78 @@ TEST(ObjlockBin, RemoveBypassGcRefusedForLockBuckets)
   EXPECT_EQ(nullptr, bin::remove_bypass_gc_refused(false, true));
 }
 
-TEST(ObjlockBin, LockBucketRenameRefused)
+TEST(ObjlockBin, MetadataRestBucketTypesRefused)
 {
-  // /admin/bucket?link&new-bucket-name removes the old name's entry point
-  EXPECT_NE(nullptr, bin::lock_bucket_rename_refused(true, true, false));
-  // changing only the owner, radosgw-admin, plain buckets: allowed
-  EXPECT_EQ(nullptr, bin::lock_bucket_rename_refused(true, false, false));
-  EXPECT_EQ(nullptr, bin::lock_bucket_rename_refused(true, true, true));
-  EXPECT_EQ(nullptr, bin::lock_bucket_rename_refused(false, true, false));
+  // review 8081802518 #1: PUT bucket.instance of a new key that shares a
+  // lock bucket's bucket_id (lock flag dropped) made an unlocked alias of its
+  // data. Default-deny: bucket and bucket.instance, every bucket, PUT and
+  // DELETE, admin / caps / system keys alike
+  EXPECT_NE(nullptr, bin::metadata_rest_change_refused("bucket", false));
+  EXPECT_NE(nullptr, bin::metadata_rest_change_refused("bucket.instance", false));
+  // other metadata types: as upstream
+  for (auto t : {"user", "roles", "topic", "account", "group", "otp", ""}) {
+    EXPECT_EQ(nullptr, bin::metadata_rest_change_refused(t, false)) << t;
+  }
+  // no prefix / suffix tricks: only the exact type names exist
+  EXPECT_EQ(nullptr, bin::metadata_rest_change_refused("bucket.instance2", false));
+  // radosgw-admin metadata put / rm: the cluster root's tool may
+  EXPECT_EQ(nullptr, bin::metadata_rest_change_refused("bucket", true));
+  EXPECT_EQ(nullptr, bin::metadata_rest_change_refused("bucket.instance", true));
 }
 
-TEST(ObjlockBin, BucketMetadataChangeRefused)
+TEST(ObjlockBin, BucketLinkRefused)
 {
-  // review 8079600644 #2: DELETE /admin/metadata/bucket hid a lock bucket,
-  // PUT bucket.instance could drop its object lock configuration
-  EXPECT_NE(nullptr, bin::bucket_metadata_change_refused(true, false, false));
-  EXPECT_NE(nullptr, bin::bucket_metadata_change_refused(true, true, false));
-  // nor can a PUT make (or point a name at) an object lock bucket
-  EXPECT_NE(nullptr, bin::bucket_metadata_change_refused(false, true, false));
-  // plain buckets: as upstream
-  EXPECT_EQ(nullptr, bin::bucket_metadata_change_refused(false, false, false));
-  // radosgw-admin metadata put / rm: the cluster root's tool may
-  EXPECT_EQ(nullptr, bin::bucket_metadata_change_refused(true, false, true));
-  EXPECT_EQ(nullptr, bin::bucket_metadata_change_refused(true, true, true));
-  EXPECT_EQ(nullptr, bin::bucket_metadata_change_refused(false, true, true));
+  using LV = bin::LinkView;
+  auto lv = [](bool lock, bool cur, bool rename, bool texists, bool tsame) {
+    LV v;
+    v.source_lock = lock;
+    v.source_is_current = cur;
+    v.name_changes = rename;
+    v.target_exists = texists;
+    v.target_same_id = tsame;
+    return v;
+  };
+  // plain bucket, change owner only (target = its own entry point): allowed
+  EXPECT_EQ(nullptr, bin::bucket_link_refused(lv(false, true, false, true, true), false));
+  // plain bucket renamed to a free name: allowed
+  EXPECT_EQ(nullptr, bin::bucket_link_refused(lv(false, true, true, false, false), false));
+  // review 8081802518 #2: renaming onto an existing name (a lock bucket's)
+  EXPECT_NE(nullptr, bin::bucket_link_refused(lv(false, true, true, true, false), false));
+  // bucket-id of another instance (stale / pre-reshard / orphan alias)
+  // re-pointing a name: refused, also when the name is free
+  EXPECT_NE(nullptr, bin::bucket_link_refused(lv(false, false, false, true, false), false));
+  EXPECT_NE(nullptr, bin::bucket_link_refused(lv(false, false, true, false, false), false));
+  // same name, entry point points elsewhere
+  EXPECT_NE(nullptr, bin::bucket_link_refused(lv(false, true, false, true, false), false));
+  // lock buckets: never linked, not even a change of owner
+  EXPECT_NE(nullptr, bin::bucket_link_refused(lv(true, true, false, true, true), false));
+  EXPECT_NE(nullptr, bin::bucket_link_refused(lv(true, true, true, false, false), false));
+  // radosgw-admin bucket link: the cluster root's tool may
+  EXPECT_EQ(nullptr, bin::bucket_link_refused(lv(true, false, true, true, false), true));
+}
+
+TEST(ObjlockBin, BucketUnlinkIndexFixPeriodRefused)
+{
+  EXPECT_NE(nullptr, bin::bucket_unlink_refused(true, false));
+  EXPECT_EQ(nullptr, bin::bucket_unlink_refused(true, true));
+  EXPECT_EQ(nullptr, bin::bucket_unlink_refused(false, false));
+
+  EXPECT_NE(nullptr, bin::lock_bucket_index_fix_refused(true, true, false));
+  EXPECT_EQ(nullptr, bin::lock_bucket_index_fix_refused(true, false, false));
+  EXPECT_EQ(nullptr, bin::lock_bucket_index_fix_refused(false, true, false));
+  EXPECT_EQ(nullptr, bin::lock_bucket_index_fix_refused(true, true, true));
+
+  EXPECT_NE(nullptr, bin::period_post_refused(false));
+  EXPECT_EQ(nullptr, bin::period_post_refused(true));
+}
+
+TEST(ObjlockBin, SysBucketInstanceOnlyForReads)
+{
+  // rgwx-bucket-instance (system requests): reads only
+  EXPECT_EQ(nullptr, bin::sys_bucket_instance_refused(false, false, false));
+  EXPECT_EQ(nullptr, bin::sys_bucket_instance_refused(true, true, false));
+  EXPECT_NE(nullptr, bin::sys_bucket_instance_refused(true, false, false));
+  EXPECT_EQ(nullptr, bin::sys_bucket_instance_refused(true, false, true));
 }
 
 TEST(ObjlockBin, LockConfigSystemMayOnlyRaise)

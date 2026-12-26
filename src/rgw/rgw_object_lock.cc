@@ -322,26 +322,69 @@ const char* remove_bypass_gc_refused(bool obj_lock_enabled, bool admin_tool)
   return nullptr;
 }
 
-const char* lock_bucket_rename_refused(bool obj_lock_enabled,
-                                       bool name_changes, bool admin_tool)
-{
-  if (obj_lock_enabled && name_changes && !admin_tool) {
-    return "object lock buckets can't be moved to another name or tenant";
-  }
-  return nullptr;
-}
-
-const char* bucket_metadata_change_refused(bool current_lock, bool new_lock,
-                                           bool admin_tool)
+const char* metadata_rest_change_refused(std::string_view type,
+                                         bool admin_tool)
 {
   if (admin_tool) {
     return nullptr;
   }
-  if (current_lock) {
-    return "the metadata of object lock buckets can't be changed or removed";
+  if (type == "bucket" || type == "bucket.instance") {
+    return "bucket entry points and bucket instances can't be changed or "
+           "removed through the metadata API";
   }
-  if (new_lock) {
-    return "object lock buckets can't be made through the metadata API";
+  return nullptr;
+}
+
+const char* bucket_link_refused(const LinkView& v, bool admin_tool)
+{
+  if (admin_tool) {
+    return nullptr;
+  }
+  if (v.source_lock) {
+    return "object lock buckets can't be linked, moved or given to another "
+           "owner through the admin API";
+  }
+  if (!v.source_is_current) {
+    return "only the bucket instance a bucket name points to can be linked";
+  }
+  if (v.target_exists && (v.name_changes || !v.target_same_id)) {
+    return "the bucket name is already in use";
+  }
+  return nullptr;
+}
+
+const char* bucket_unlink_refused(bool obj_lock_enabled, bool admin_tool)
+{
+  if (obj_lock_enabled && !admin_tool) {
+    return "object lock buckets can't be unlinked through the admin API";
+  }
+  return nullptr;
+}
+
+const char* lock_bucket_index_fix_refused(bool obj_lock_enabled, bool fix,
+                                          bool admin_tool)
+{
+  if (obj_lock_enabled && fix && !admin_tool) {
+    return "the index of object lock buckets can't be fixed through the "
+           "admin API";
+  }
+  return nullptr;
+}
+
+const char* period_post_refused(bool admin_tool)
+{
+  if (!admin_tool) {
+    return "periods can't be pushed or committed through the admin API";
+  }
+  return nullptr;
+}
+
+const char* sys_bucket_instance_refused(bool has_bucket_instance,
+                                        bool read_only_method,
+                                        bool admin_tool)
+{
+  if (has_bucket_instance && !read_only_method && !admin_tool) {
+    return "rgwx-bucket-instance is only accepted for reads";
   }
   return nullptr;
 }

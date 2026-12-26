@@ -346,28 +346,75 @@ bool admin_tool();
  * bucket before anything is deleted. radosgw-admin (`admin_tool`) may. */
 const char* remove_bypass_gc_refused(bool obj_lock_enabled, bool admin_tool);
 
-/* Why moving an object lock bucket to another name or tenant (the admin
- * REST API's /admin/bucket?link with new-bucket-name or another tenant) is
- * refused, or nullptr. The move removes the old name's entry point, so the
- * tenant's bucket is gone under its name and a plain bucket can be created
- * in its place. Changing only the owner is not refused. radosgw-admin may. */
-const char* lock_bucket_rename_refused(bool obj_lock_enabled,
-                                       bool name_changes, bool admin_tool);
+/* The admin REST API (/admin/..., reached over the network with admin,
+ * caps or system keys) is default-deny for the parts that can change where
+ * a bucket's name points or what an instance says about its data: anything
+ * below the cluster root must not be able to destroy, hide, alias, rename or
+ * unlock an object lock bucket (review 8081802518). radosgw-admin
+ * (`admin_tool`), the cluster root's tool, is never refused by these.
+ *
+ * Why a metadata REST API PUT / DELETE of metadata type `type` is refused,
+ * or nullptr. The `bucket` (entry point: name -> bucket_id) and
+ * `bucket.instance` (bucket info: flags, object lock, index layout, marker)
+ * types are refused for every bucket in the daemon: a PUT can point a name
+ * at another instance, or create a new instance that shares an existing
+ * bucket's index and data (same bucket_id / marker) without the object lock
+ * flag; a DELETE hides a bucket. Nothing on an NK cluster uses them (NK runs
+ * radosgw-admin; multisite metadata sync writes in-process). Other types
+ * (user, roles, topic, account, group, otp) are not refused here. */
+const char* metadata_rest_change_refused(std::string_view type,
+                                         bool admin_tool);
 
-/* Why a metadata REST API request (PUT / DELETE /admin/metadata/bucket or
- * bucket.instance, admin or system keys) on a bucket entry point or bucket
- * instance is refused, or nullptr. `current_lock`: the entry point points
- * to / the instance is an object lock bucket now; `new_lock`: a PUT's entry
- * point would point to / instance would be an object lock bucket. Deleting
- * or replacing the entry point hides the bucket (its name can then be
- * taken by a plain bucket), and the instance JSON can drop the object lock
- * configuration, so both are refused for object lock buckets; a PUT can't
- * make an object lock bucket either (only the operator's CreateBucket and
- * PutBucketObjectLockConfiguration, with their limits, do). Multisite
- * metadata sync writes in-process, not through this API. radosgw-admin
- * (`radosgw-admin metadata put / rm`) may. */
-const char* bucket_metadata_change_refused(bool current_lock, bool new_lock,
-                                           bool admin_tool);
+/* What /admin/bucket?link (RGWBucketAdminOp::link()) is about to do. */
+struct LinkView {
+  bool source_lock = false;      /* the instance being linked has object lock */
+  bool source_is_current = true; /* it is the instance its own name points to
+                                  * (false: bucket-id names another instance,
+                                  * or its name has no entry point) */
+  bool name_changes = false;     /* new-bucket-name / another tenant */
+  bool target_exists = false;    /* the target name has an entry point */
+  bool target_same_id = false;   /* ... and it points to this bucket_id */
+};
+
+/* Why /admin/bucket?link is refused, or nullptr. In the daemon:
+ * - an object lock bucket is never linked: not moved to another name or
+ *   tenant (that removes the old name's entry point), not given to another
+ *   owner (the tenant would lose it);
+ * - only the instance a name points to now can be linked (bucket-id naming
+ *   a stale or orphan instance could re-point a name or make an alias of
+ *   another bucket's data);
+ * - the link may not take over a name that exists and points elsewhere
+ *   (renaming onto an existing name overwrote its entry point and hid that
+ *   bucket, review 8081802518 #2). */
+const char* bucket_link_refused(const LinkView& v, bool admin_tool);
+
+/* Why /admin/bucket (POST, unlink) of a bucket is refused, or nullptr. An
+ * unlinked object lock bucket disappears from its tenant's bucket list (and
+ * then from NK's panel), and its owner can be removed without purge-data. */
+const char* bucket_unlink_refused(bool obj_lock_enabled, bool admin_tool);
+
+/* Why GET /admin/bucket?index&fix=true on a bucket is refused, or nullptr.
+ * fix rewrites the bucket index (stale entries, multipart entries, header
+ * stats, tag timeout); not needed over the network for object lock
+ * buckets. Checking without fix is not refused. */
+const char* lock_bucket_index_fix_refused(bool obj_lock_enabled, bool fix,
+                                          bool admin_tool);
+
+/* Why POST /admin/realm/period (period push / commit over the network) is
+ * refused, or nullptr. A pushed period can make this zone a non-master
+ * (metadata sync then writes the bucket instances a remote "master" serves,
+ * in-process) or change zonegroup placement / tiers. NK clusters are single
+ * site; the cluster root runs radosgw-admin period commands locally. */
+const char* period_post_refused(bool admin_tool);
+
+/* Why a system request that names a bucket instance (rgwx-bucket-instance)
+ * is refused, or nullptr. That addresses an instance by bucket_id, not the
+ * one the name points to; for anything but GET / HEAD it is refused (nothing
+ * in Ceph v20 sends it; a stale instance without the object lock flag that
+ * shares a lock bucket's data would bypass every lock check). */
+const char* sys_bucket_instance_refused(bool has_bucket_instance,
+                                        bool read_only_method,
+                                        bool admin_tool);
 
 /* Instances "" and "null" both name the null version. */
 bool same_instance(std::string_view a, std::string_view b);
