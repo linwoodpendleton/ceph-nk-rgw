@@ -292,8 +292,9 @@ bool lowers_default_retention(const RGWObjectLock& cur,
 /* Why replacing the bucket's object lock configuration `cur` by `next` is
  * refused, or nullptr if it is allowed. Only a system request (the
  * operator) may set an object lock configuration at all: the first rule of
- * a bucket, turning object lock on for an existing versioned bucket, or any
- * later change. Otherwise an owner key could set N to a hundred years as
+ * a bucket created with object lock, or any later change (turning object
+ * lock on for an existing bucket is refused for everyone,
+ * enable_lock_refused()). Otherwise an owner key could set N to a hundred years as
  * the first rule (or raise it later), and as N can never be lowered again
  * that lock bomb would be permanent. Once the bucket has a default
  * retention, the operator may only raise the period or switch GOVERNANCE to
@@ -346,6 +347,23 @@ const char* client_retention_refused(bool lock_enabled,
  * how long nobody can delete anything in them. */
 const char* create_lock_bucket_refused(bool obj_lock_enabled,
                                        bool system_request);
+
+/* Why turning object lock on for a bucket that exists without it is
+ * refused, or nullptr (review 8089779704 follow-ups 2 and 3). Object lock is
+ * only enabled when a bucket is created (CreateBucket with
+ * x-amz-bucket-object-lock-enabled: true, operator only, see
+ * create_lock_bucket_refused()); PutObjectLockConfiguration on a bucket
+ * without it, and CreateBucket of an existing bucket without it with the
+ * header, are refused for everyone below the cluster root, system requests
+ * included. Otherwise a leaked operator key could turn any tenant's
+ * versioned bucket into a lock bucket (a lock bomb on data that is already
+ * there, removable only by the cluster root), and a lifecycle rule set
+ * before (e.g. expiring current versions) would stay and keep moving files
+ * into the bin. NK only ever creates lock buckets new. `lock_enabled`: the
+ * bucket's object lock flag now. A bucket that has object lock may get its
+ * first rule or a higher N (lock_config_change_refused()). radosgw-admin
+ * may (it has no command for it anyway). */
+const char* enable_lock_refused(bool lock_enabled, bool admin_tool);
 
 /* radosgw-admin, the cluster root's tool, deletes objects as upstream Ceph
  * does: its deletions (rgw_remove_object(): object rm, bucket rm
@@ -517,9 +535,24 @@ const char* sys_bucket_instance_refused(bool has_bucket_instance,
  *    name, and any operation added upstream later. Tenants do these with
  *    their own keys, where the bin applies.
  *
+ * 3. IAM, STS and SNS topic actions (review 8089779704 follow-up 1): a
+ *    system request may only read (Get* / List*: roles, role policies,
+ *    users, access key lists, groups, OIDC providers, topics). Every write
+ *    is refused, with or without rgwx-uid: CreateRole, PutRolePolicy,
+ *    AttachRolePolicy, CreateUser / CreateAccessKey / ... through IAM,
+ *    OIDC providers, groups, user policies, topics, and every STS action
+ *    (AssumeRole, GetSessionToken, ...: they mint credentials). NK's
+ *    short-lived operator key needs none of them, and what they create
+ *    (a role with s3:* that trusts anyone, a topic, an OIDC provider)
+ *    outlives the key: removing the operator user would not remove it. New
+ *    upstream actions are refused until they are reviewed (the reads are an
+ *    allowlist of op types, service_api_read_op()).
+ *
  * radosgw-admin (`admin_tool`) never goes through here. */
 struct SysRequestView {
   bool lock_bucket = false;   /* the bucket exists and has object lock */
+  bool service_api = false;   /* an IAM, STS or SNS (topic) action: a POST
+                               * without a bucket that carries Action= */
   bool read_only = false;     /* GET / HEAD / OPTIONS */
   RGWOpType op_type = RGW_OP_UNKNOWN;
   bool multisite = false;     /* this zone syncs with other zones */
@@ -530,6 +563,14 @@ struct SysRequestView {
  * gets the rgwx-* parameter that was refused, if any. */
 const char* sys_request_refused(const SysRequestView& v, bool admin_tool,
                                 std::string* param = nullptr);
+
+/* Is `t` an IAM, STS, OIDC provider or SNS topic op (the service APIs a
+ * POST without a bucket reaches with Action=)? */
+bool service_api_op(RGWOpType t);
+
+/* Is `t` one of the service API reads a system request may do (Get* /
+ * List* of IAM, OIDC providers and topics; no STS action is a read)? */
+bool service_api_read_op(RGWOpType t);
 
 /* A lifecycle rule as far as object lock buckets care. */
 struct LcRuleView {

@@ -170,7 +170,9 @@ bool rate_limit(rgw::sal::Driver* driver, req_state* s) {
  * yet, so only the parameters a zone never accepts are refused), once the
  * bucket is loaded, before the op runs any of its code, and after
  * init_processing() (POST object authenticates there). CreateBucket loads
- * its bucket in execute() and checks there (RGWCreateBucket::execute()). */
+ * its bucket in execute() and checks there (RGWCreateBucket::execute()).
+ * IAM / STS / SNS actions of system requests: reads only (review
+ * 8089779704 follow-up 1), refused at the first check. */
 static int nk_sys_request_gate(RGWOp* op, req_state* s,
                                rgw::sal::Driver* driver, bool bucket_loaded)
 {
@@ -183,6 +185,11 @@ static int nk_sys_request_gate(RGWOp* op, req_state* s,
                   s->bucket->get_info().obj_lock_enabled();
   v.read_only = s->op == OP_GET || s->op == OP_HEAD || s->op == OP_OPTIONS;
   v.op_type = op->get_type();
+  /* IAM / STS / SNS: RGWRESTMgr_S3::get_handler() sends a POST without a
+   * bucket that carries Action= to them (the op type is checked as well) */
+  v.service_api = !(s->prot_flags & RGW_REST_SWIFT) &&
+                  s->init_state.url_bucket.empty() && s->op == OP_POST &&
+                  s->info.args.exists("Action");
   v.multisite = rgw_nk_zone_multisite(driver);
   for (const auto& [name, val] : s->info.args.get_sys_params()) {
     v.params.push_back(name);

@@ -336,6 +336,15 @@ const char* create_lock_bucket_refused(bool obj_lock_enabled,
   return nullptr;
 }
 
+const char* enable_lock_refused(bool lock_enabled, bool admin_tool)
+{
+  if (!lock_enabled && !admin_tool) {
+    return "object lock can only be enabled when a bucket is created "
+        "(x-amz-bucket-object-lock-enabled), not on an existing bucket";
+  }
+  return nullptr;
+}
+
 static std::atomic<bool> admin_tool_flag{false};
 
 void set_admin_tool()
@@ -500,11 +509,72 @@ static bool sys_operator_op(RGWOpType t)
   }
 }
 
+bool service_api_op(RGWOpType t)
+{
+  if (t >= RGW_OP_PUT_USER_POLICY && t <= RGW_OP_LIST_ATTACHED_GROUP_POLICIES) {
+    return true; /* IAM: user policies, roles, users, access keys, groups */
+  }
+  if (t >= RGW_OP_CREATE_OIDC_PROVIDER &&
+      t <= RGW_OP_UPDATE_OIDC_PROVIDER_THUMBPRINT) {
+    return true;
+  }
+  switch (t) {
+  case RGW_STS_ASSUME_ROLE:
+  case RGW_STS_GET_SESSION_TOKEN:
+  case RGW_STS_ASSUME_ROLE_WEB_IDENTITY:
+  case RGW_OP_PUBSUB_TOPIC_CREATE:
+  case RGW_OP_PUBSUB_TOPICS_LIST:
+  case RGW_OP_PUBSUB_TOPIC_GET:
+  case RGW_OP_PUBSUB_TOPIC_SET:
+  case RGW_OP_PUBSUB_TOPIC_DELETE:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool service_api_read_op(RGWOpType t)
+{
+  switch (t) {
+  case RGW_OP_GET_USER_POLICY:
+  case RGW_OP_LIST_USER_POLICIES:
+  case RGW_OP_LIST_ATTACHED_USER_POLICIES:
+  case RGW_OP_GET_ROLE:
+  case RGW_OP_LIST_ROLES:
+  case RGW_OP_GET_ROLE_POLICY:
+  case RGW_OP_LIST_ROLE_POLICIES:
+  case RGW_OP_LIST_ATTACHED_ROLE_POLICIES:
+  case RGW_OP_LIST_ROLE_TAGS:
+  case RGW_OP_GET_USER:
+  case RGW_OP_LIST_USERS:
+  case RGW_OP_LIST_ACCESS_KEYS:
+  case RGW_OP_GET_GROUP:
+  case RGW_OP_LIST_GROUPS:
+  case RGW_OP_LIST_GROUPS_FOR_USER:
+  case RGW_OP_GET_GROUP_POLICY:
+  case RGW_OP_LIST_GROUP_POLICIES:
+  case RGW_OP_LIST_ATTACHED_GROUP_POLICIES:
+  case RGW_OP_GET_OIDC_PROVIDER:
+  case RGW_OP_LIST_OIDC_PROVIDERS:
+  case RGW_OP_PUBSUB_TOPICS_LIST:
+  case RGW_OP_PUBSUB_TOPIC_GET:
+    return true;
+  default:
+    return false;
+  }
+}
+
 const char* sys_request_refused(const SysRequestView& v, bool admin_tool,
                                 std::string* param)
 {
   if (admin_tool) {
     return nullptr;
+  }
+  if ((v.service_api || service_api_op(v.op_type)) &&
+      !service_api_read_op(v.op_type)) {
+    return "a system request may only read IAM, STS and topic (SNS) state; "
+        "roles, policies, users, access keys, OIDC providers, topics and "
+        "STS credentials are not created or changed with it";
   }
   for (const auto& p : v.params) {
     if (p == "rgwx-uid") {

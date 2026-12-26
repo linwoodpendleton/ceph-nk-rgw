@@ -844,3 +844,104 @@ TEST(ObjlockBin, MarkerVersionRefused)
   EXPECT_EQ(nullptr, bin::marker_version_refused(true, "v1", true, true));
   EXPECT_EQ(nullptr, bin::marker_version_refused(false, "v1", true, false));
 }
+
+// review 8089779704 follow-ups 2 and 3: object lock is only turned on when a
+// bucket is created; never for an existing bucket, system requests included
+TEST(ObjlockBin, EnableLockOnlyAtCreate)
+{
+  EXPECT_NE(nullptr, bin::enable_lock_refused(false, false));
+  // a lock bucket keeps its rule changes to lock_config_change_refused()
+  EXPECT_EQ(nullptr, bin::enable_lock_refused(true, false));
+  // radosgw-admin
+  EXPECT_EQ(nullptr, bin::enable_lock_refused(false, true));
+  // raising N on a lock bucket stays allowed within the cap
+  EXPECT_EQ(nullptr, bin::lock_config_change_refused(
+      lock_days(30, "COMPLIANCE"), lock_days(60, "COMPLIANCE"), true, 3650));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(
+      lock_days(30, "COMPLIANCE"), lock_days(3651, "COMPLIANCE"), true, 3650));
+}
+
+static bin::SysRequestView svc(RGWOpType t, bool service_api = true,
+                               std::vector<std::string> params = {})
+{
+  bin::SysRequestView v;
+  v.op_type = t;
+  v.service_api = service_api;
+  v.params = std::move(params);
+  return v;
+}
+
+// review 8089779704 follow-up 1: IAM / STS / SNS actions of system requests
+// are reads only, with or without rgwx-uid
+TEST(ObjlockBin, SysRequestServiceApiReadsOnly)
+{
+  const RGWOpType writes[] = {
+    RGW_OP_CREATE_ROLE, RGW_OP_DELETE_ROLE, RGW_OP_MODIFY_ROLE_TRUST_POLICY,
+    RGW_OP_PUT_ROLE_POLICY, RGW_OP_DELETE_ROLE_POLICY,
+    RGW_OP_ATTACH_ROLE_POLICY, RGW_OP_DETACH_ROLE_POLICY, RGW_OP_TAG_ROLE,
+    RGW_OP_UNTAG_ROLE, RGW_OP_UPDATE_ROLE,
+    RGW_OP_PUT_USER_POLICY, RGW_OP_DELETE_USER_POLICY,
+    RGW_OP_ATTACH_USER_POLICY, RGW_OP_DETACH_USER_POLICY,
+    RGW_OP_CREATE_USER, RGW_OP_UPDATE_USER, RGW_OP_DELETE_USER,
+    RGW_OP_CREATE_ACCESS_KEY, RGW_OP_UPDATE_ACCESS_KEY,
+    RGW_OP_DELETE_ACCESS_KEY,
+    RGW_OP_CREATE_GROUP, RGW_OP_UPDATE_GROUP, RGW_OP_DELETE_GROUP,
+    RGW_OP_ADD_USER_TO_GROUP, RGW_OP_REMOVE_USER_FROM_GROUP,
+    RGW_OP_PUT_GROUP_POLICY, RGW_OP_DELETE_GROUP_POLICY,
+    RGW_OP_ATTACH_GROUP_POLICY, RGW_OP_DETACH_GROUP_POLICY,
+    RGW_OP_CREATE_OIDC_PROVIDER, RGW_OP_DELETE_OIDC_PROVIDER,
+    RGW_OP_ADD_CLIENTID_TO_OIDC_PROVIDER,
+    RGW_OP_REMOVE_CLIENTID_FROM_OIDC_PROVIDER,
+    RGW_OP_UPDATE_OIDC_PROVIDER_THUMBPRINT,
+    RGW_STS_ASSUME_ROLE, RGW_STS_GET_SESSION_TOKEN,
+    RGW_STS_ASSUME_ROLE_WEB_IDENTITY,
+    RGW_OP_PUBSUB_TOPIC_CREATE, RGW_OP_PUBSUB_TOPIC_SET,
+    RGW_OP_PUBSUB_TOPIC_DELETE,
+  };
+  for (auto t : writes) {
+    EXPECT_TRUE(bin::service_api_op(t)) << t;
+    EXPECT_FALSE(bin::service_api_read_op(t)) << t;
+    for (bool multisite : {false, true}) {
+      auto v = svc(t);
+      v.multisite = multisite;
+      EXPECT_NE(nullptr, bin::sys_request_refused(v, false)) << t;
+      v.params = {"rgwx-uid"};
+      EXPECT_NE(nullptr, bin::sys_request_refused(v, false)) << t;
+      // classified by op type too, even if the request shape was missed
+      v.service_api = false;
+      EXPECT_NE(nullptr, bin::sys_request_refused(v, false)) << t;
+    }
+    // radosgw-admin
+    EXPECT_EQ(nullptr, bin::sys_request_refused(svc(t), true)) << t;
+  }
+  const RGWOpType reads[] = {
+    RGW_OP_GET_ROLE, RGW_OP_LIST_ROLES, RGW_OP_GET_ROLE_POLICY,
+    RGW_OP_LIST_ROLE_POLICIES, RGW_OP_LIST_ATTACHED_ROLE_POLICIES,
+    RGW_OP_LIST_ROLE_TAGS, RGW_OP_GET_USER_POLICY, RGW_OP_LIST_USER_POLICIES,
+    RGW_OP_LIST_ATTACHED_USER_POLICIES, RGW_OP_GET_USER, RGW_OP_LIST_USERS,
+    RGW_OP_LIST_ACCESS_KEYS, RGW_OP_GET_GROUP, RGW_OP_LIST_GROUPS,
+    RGW_OP_LIST_GROUPS_FOR_USER, RGW_OP_GET_GROUP_POLICY,
+    RGW_OP_LIST_GROUP_POLICIES, RGW_OP_LIST_ATTACHED_GROUP_POLICIES,
+    RGW_OP_GET_OIDC_PROVIDER, RGW_OP_LIST_OIDC_PROVIDERS,
+    RGW_OP_PUBSUB_TOPICS_LIST, RGW_OP_PUBSUB_TOPIC_GET,
+  };
+  for (auto t : reads) {
+    EXPECT_TRUE(bin::service_api_op(t)) << t;
+    EXPECT_EQ(nullptr, bin::sys_request_refused(svc(t), false)) << t;
+    EXPECT_EQ(nullptr, bin::sys_request_refused(svc(t, true, {"rgwx-uid"}),
+                                                false)) << t;
+  }
+  // a service API request whose op is unknown (a new upstream action): refused
+  EXPECT_NE(nullptr, bin::sys_request_refused(svc(RGW_OP_UNKNOWN), false));
+  // S3 bucket / object ops are not service API ops; unchanged
+  for (auto t : {RGW_OP_CREATE_BUCKET, RGW_OP_PUT_OBJ, RGW_OP_GET_OBJ,
+                 RGW_OP_PUT_BUCKET_OBJ_LOCK, RGW_OP_PUT_LC,
+                 RGW_OP_PUBSUB_NOTIF_CREATE}) {
+    EXPECT_FALSE(bin::service_api_op(t)) << t;
+    EXPECT_EQ(nullptr, bin::sys_request_refused(svc(t, false, {"rgwx-uid"}),
+                                                false)) << t;
+  }
+  // the rgwx-* allowlist still applies to the reads
+  EXPECT_NE(nullptr, bin::sys_request_refused(
+      svc(RGW_OP_LIST_ROLES, true, {"rgwx-version-id"}), false));
+}

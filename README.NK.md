@@ -21,6 +21,15 @@ never refused by these patches.
   until max(its lock, now + N days), N = the bucket's default retention.
 - Nobody can lower N; clients can't set a lock longer than N; non-system
   users can't change or delete lifecycle, versioning or the lock rule.
+- Object lock is only turned on when a bucket is created (CreateBucket with
+  `x-amz-bucket-object-lock-enabled: true`, operator only). PutObjectLock-
+  Configuration on a bucket without object lock, and CreateBucket of an
+  existing bucket without it with that header, are refused (403) for every
+  key below the cluster root, system keys included
+  (`enable_lock_refused()`, review 8089779704 follow-ups 2 / 3): a leaked
+  operator key can't turn a tenant's existing versioned bucket into a lock
+  bucket, and a lifecycle rule set before can't survive into one. A lock
+  bucket may get its first rule and a higher N (capped, see Lock bombs).
 - Admin REST purge / bypass-gc, unlink, link, rename, index fix, metadata
   writes and period push are refused in the daemon.
 
@@ -111,6 +120,23 @@ settings NK needs:
 | PutObjectRetention | extend only (no governance bypass for system requests); within now + N (+15 min) |
 | DeleteBucket | upstream refuses it unless the bucket is empty (NK's rollback of a failed create) |
 
+**IAM, STS and SNS topics (review 8089779704 follow-up 1).** A system
+request (with or without `rgwx-uid`) may only read them: Get* / List* of
+roles, role / user / group policies, users, access key lists, groups, OIDC
+providers and topics (an allowlist of op types, `service_api_read_op()`).
+Every write is refused at the first gate: CreateRole, PutRolePolicy,
+AttachRolePolicy, UpdateAssumeRolePolicy, CreateUser / CreateAccessKey /
+... through IAM, groups, user policies, OIDC providers, CreateTopic /
+SetTopicAttributes / DeleteTopic, and every STS action (AssumeRole,
+GetSessionToken, AssumeRoleWithWebIdentity mint credentials). What these
+create outlives the short-lived operator user (`user rm` doesn't remove a
+role or a topic); NK needs none of them. New upstream actions are refused
+until reviewed. Keys that are not system keys keep upstream's IAM / STS
+behaviour (their own caps / account permissions); STS stays off on NK
+clusters. Cost: a multisite secondary forwards IAM / topic writes to the
+metadata master as system requests; the master refuses them (NK clusters
+are single site; make such changes on the master or with radosgw-admin).
+
 Everything else is refused for system requests on a lock bucket: PUT / POST
 / COPY of objects, multipart, object / version DELETE, multi-object delete,
 ACLs, bucket policy, tags, legal hold, versioning, replication,
@@ -185,7 +211,9 @@ database, not on the master, not on nodes):
    it can read, create new lock buckets, raise N up to the cluster cap,
    extend locks within N and set bin-cleaning lifecycle rules. It cannot
    delete, shorten, unlock, rewrite or hide locked data, write data into a
-   lock bucket, or plant a lock longer than `rgw_nk_objlock_max_days`.
+   lock bucket, plant a lock longer than `rgw_nk_objlock_max_days`, turn
+   object lock on for an existing bucket, or leave IAM roles, policies,
+   users, OIDC providers, topics or STS credentials behind.
 
 ## Build / tests
 

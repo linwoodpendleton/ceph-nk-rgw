@@ -3816,6 +3816,21 @@ void RGWCreateBucket::execute(optional_yield y)
     }
   }
 
+  /* object lock recycle bin: x-amz-bucket-object-lock-enabled on a bucket
+   * that exists without object lock doesn't turn it on (upstream doesn't
+   * either); refused with the reason instead of BucketAlreadyOwnedByYou
+   * (rgw::objlock_bin::enable_lock_refused()) */
+  if (s->bucket_exists && createparams.obj_lock_enabled) {
+    if (const char* why = rgw::objlock_bin::enable_lock_refused(
+            s->bucket->get_info().obj_lock_enabled(),
+            rgw::objlock_bin::admin_tool()); why) {
+      s->err.message = why;
+      ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
+      op_ret = -EACCES;
+      return;
+    }
+  }
+
   if (s->bucket_exists) {
     const RGWBucketInfo& info = s->bucket->get_info();
 
@@ -9477,13 +9492,24 @@ int RGWPutBucketObjectLock::verify_permission(optional_yield y)
 void RGWPutBucketObjectLock::execute(optional_yield y)
 {
   /* object lock recycle bin: only the operator (system requests) sets an
-   * object lock configuration, the first rule and turning object lock on
-   * for an existing bucket included (see objlock_bin_lock_config_refused()
+   * object lock configuration, the first rule included (see
+   * objlock_bin_lock_config_refused()
    * below). Refused before anything else, in execute() and not in
    * verify_permission(), where a failure is overridden for --admin users. */
   if (!s->system_request) {
     s->err.message = "the object lock configuration can only be set by the "
         "operator";
+    ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
+    op_ret = -EACCES;
+    return;
+  }
+  /* object lock is only turned on when a bucket is created
+   * (rgw::objlock_bin::enable_lock_refused(), review 8089779704 follow-ups
+   * 2 and 3): not for an existing bucket, system requests included */
+  if (const char* why = rgw::objlock_bin::enable_lock_refused(
+          s->bucket->get_info().obj_lock_enabled(),
+          rgw::objlock_bin::admin_tool()); why) {
+    s->err.message = why;
     ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
     op_ret = -EACCES;
     return;
@@ -9557,15 +9583,14 @@ void RGWPutBucketObjectLock::execute(optional_yield y)
     if (objlock_bin_lock_config_refused(this, s, obj_lock)) {
       return -EACCES; /* the bucket info was reloaded after a race */
     }
-    if (!s->bucket->get_info().obj_lock_enabled()) {
-      // automatically enable object lock if the bucket is versioning-enabled
-      if (!s->bucket->get_info().versioning_enabled()) {
-        s->err.message = "Object lock cannot be enabled unless the "
-            "bucket has versioning enabled";
-        ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
-        return -ERR_INVALID_BUCKET_STATE;
-      }
-      s->bucket->get_info().flags |= BUCKET_OBJ_LOCK_ENABLED;
+    /* NK: never turned on here (the bucket info was reloaded after a
+     * race); upstream enabled it for any versioned bucket */
+    if (const char* why = rgw::objlock_bin::enable_lock_refused(
+            s->bucket->get_info().obj_lock_enabled(),
+            rgw::objlock_bin::admin_tool()); why) {
+      s->err.message = why;
+      ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
+      return -EACCES;
     }
 
     s->bucket->get_info().obj_lock = obj_lock;
