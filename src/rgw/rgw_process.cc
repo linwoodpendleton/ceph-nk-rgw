@@ -166,9 +166,11 @@ bool rate_limit(rgw::sal::Driver* driver, req_state* s) {
  * key, a multisite peer) is an allowlist: the rgwx-* parameters it may
  * carry, and what it may do to an object lock bucket
  * (rgw::objlock_bin::sys_request_refused(), review 8085640514). Checked
- * twice: before anything reads the request's parameters (the bucket is not
- * loaded yet, so only the parameters a zone never accepts are refused) and
- * once the bucket is loaded, before the op runs any of its code. */
+ * before anything reads the request's parameters (the bucket is not loaded
+ * yet, so only the parameters a zone never accepts are refused), once the
+ * bucket is loaded, before the op runs any of its code, and after
+ * init_processing() (POST object authenticates there). CreateBucket loads
+ * its bucket in execute() and checks there (RGWCreateBucket::execute()). */
 static int nk_sys_request_gate(RGWOp* op, req_state* s,
                                rgw::sal::Driver* driver, bool bucket_loaded)
 {
@@ -248,6 +250,13 @@ int rgw_process_authenticated(RGWHandler_REST * const handler,
 
   ldpp_dout(op, 2) << "init op" << dendl;
   ret = op->init_processing(y);
+  if (ret < 0) {
+    return ret;
+  }
+
+  /* again: some ops authenticate in init_processing() (POST object signs
+   * its form), so only now can they be system requests */
+  ret = nk_sys_request_gate(op, s, driver, true);
   if (ret < 0) {
     return ret;
   }

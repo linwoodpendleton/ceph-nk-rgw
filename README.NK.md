@@ -80,9 +80,12 @@ PutObject, CopyObject, CompleteMultipartUpload and DeleteObject. Closed as a
 class, in two layers.
 
 **rgw_process (`rgw::objlock_bin::sys_request_refused()`).** Every request
-with `s->system_request` is checked after the bucket is loaded and before
-the op runs any of its code (`rgw_process_authenticated()`), 403 with the
-reason otherwise:
+with `s->system_request` is checked in `rgw_process_authenticated()`
+before its parameters are read, again after the bucket is loaded and before
+the op runs any of its code, and once more after `init_processing()` (POST
+object authenticates its signed form there). CreateBucket loads its bucket
+only in `execute()` and refuses a system request on an existing lock bucket
+there. 403 with the reason otherwise:
 
 | rgwx-* query parameter | single site zone | multisite, bucket without object lock | multisite, object lock bucket |
 |---|---|---|---|

@@ -3795,6 +3795,27 @@ void RGWCreateBucket::execute(optional_yield y)
   s->bucket_exists = (op_ret != -ENOENT);
   ceph_assert(s->bucket); // creates handle even on ENOENT
 
+  /* object lock recycle bin: CreateBucket loads its bucket only here, after
+   * the system request gate of rgw_process_authenticated() ran without it.
+   * Creating an existing lock bucket again (Swift: rewriting its metadata,
+   * quota and versioning location) is not one of the operator's ops. */
+  if (s->bucket_exists && s->system_request &&
+      s->bucket->get_info().obj_lock_enabled()) {
+    rgw::objlock_bin::SysRequestView v;
+    v.lock_bucket = true;
+    v.read_only = false;
+    v.op_type = get_type();
+    v.multisite = rgw_nk_zone_multisite(driver);
+    if (const char* why = rgw::objlock_bin::sys_request_refused(
+            v, rgw::objlock_bin::admin_tool())) {
+      s->err.message = why;
+      ldpp_dout(this, 1) << "NOTICE: system request refused: create bucket "
+          << s->bucket_name << ": " << why << dendl;
+      op_ret = -EACCES;
+      return;
+    }
+  }
+
   if (s->bucket_exists) {
     const RGWBucketInfo& info = s->bucket->get_info();
 
@@ -9611,6 +9632,15 @@ void RGWPutObjRetention::execute(optional_yield y)
     ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
     op_ret = -ERR_INVALID_REQUEST;
     return;
+  }
+  /* a system request whose permission check failed (it is overridden in
+   * rgw_process_authenticated()) never read its body: verify_permission()
+   * returned before get_params() */
+  if (data.length() == 0) {
+    op_ret = get_params(y);
+    if (op_ret < 0) {
+      return;
+    }
   }
   /* object lock recycle bin: the operator only extends retention (NK's
    * renewal); a system request never shortens a lock or weakens its mode,
