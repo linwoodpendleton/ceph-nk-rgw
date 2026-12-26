@@ -55,8 +55,8 @@ create / modify / rm, keys, subusers, caps, quota, link / unlink, bucket rm,
 resource added upstream later until it is reviewed.
 
 NodeKeeper makes no admin REST calls: it manages users, keys, quota and
-stats with `radosgw-admin` and uses S3 (system user with `rgwx-uid`) for
-buckets, object lock, lifecycle and versioning. Tools that write through the
+stats with `radosgw-admin` and uses S3 (a short-lived system user with
+`rgwx-uid`, see below) for lock buckets, object lock and lifecycle. Tools that write through the
 admin REST API (e.g. the mgr dashboard's RGW user / bucket management) stop
 working; their read views keep working. A multisite secondary that forwards
 admin writes to its master is not supported.
@@ -71,6 +71,118 @@ Second layer (in case a path bypasses the entry point):
 - `?link` / `?unlink` / `?index&fix` / bypass-gc / period POST /
   `rgwx-bucket-instance` writes: refused by the per-handler checks of the
   earlier rounds.
+
+## System requests (review 8085640514): allowlists
+
+A system key (`system: true` user) used to be able to rewrite or destroy
+locked versions in place with `rgwx-version-id` / `rgwx-versioned-epoch` on
+PutObject, CopyObject, CompleteMultipartUpload and DeleteObject. Closed as a
+class, in two layers.
+
+**rgw_process (`rgw::objlock_bin::sys_request_refused()`).** Every request
+with `s->system_request` is checked after the bucket is loaded and before
+the op runs any of its code (`rgw_process_authenticated()`), 403 with the
+reason otherwise:
+
+| rgwx-* query parameter | single site zone | multisite, bucket without object lock | multisite, object lock bucket |
+|---|---|---|---|
+| `rgwx-uid` | yes | yes | yes |
+| `rgwx-zonegroup` | no | yes | yes |
+| read-side sync params on GET / HEAD (`bucket-instance`, `perm-check-uid`, `prepend-metadata`, `stat`, `sync-manifest`, `sync-cloudtiered`, `skip-decrypt`, `if-not-replicated-to`) | no | yes | yes |
+| `version-id`, `versioned-epoch`, `source-zone`, `copy-if-newer`, `no-precondition-error`, anything new | no | yes (upstream) | no |
+
+Nothing in Ceph v20 sends `version-id`, `versioned-epoch`, `source-zone`,
+`copy-if-newer` or `no-precondition-error` over REST: multisite data sync
+fetches objects and creates delete markers in-process
+(`fetch_remote_obj()`, `RGWAsyncRemoveObj`).
+
+What a system request may do to an **object lock bucket** (it exists and has
+object lock enabled), on any zone: GET / HEAD / OPTIONS, and the operator
+settings NK needs:
+
+| Operation | Limits |
+|---|---|
+| PutObjectLockConfiguration | raise N only; never lower / remove / weaken; capped by `rgw_nk_objlock_max_days` (default 3650; unchanged rule accepted) |
+| PutBucketLifecycle | rules may only clean the bin: NoncurrentVersionExpiration, ExpiredObjectDeleteMarker, AbortIncompleteMultipartUpload; no current-version Expiration, no transitions |
+| DeleteBucketLifecycle | yes |
+| PutObjectRetention | extend only (no governance bypass for system requests); within now + N (+15 min) |
+| DeleteBucket | upstream refuses it unless the bucket is empty (NK's rollback of a failed create) |
+
+Everything else is refused for system requests on a lock bucket: PUT / POST
+/ COPY of objects, multipart, object / version DELETE, multi-object delete,
+ACLs, bucket policy, tags, legal hold, versioning, replication,
+notifications, CreateBucket of the existing name, and any operation added
+upstream later. Tenants do these with their own keys, where the bin applies.
+Creating a new bucket with object lock stays operator-only
+(`create_lock_bucket_refused()`).
+
+**RADOS layer (under every write, also in-process).**
+
+- `RGWRados::Object::Write::_do_write_meta()`: in an object lock bucket a
+  version that exists is never written again (with a default retention:
+  always; without one: while it is locked by a retention of any mode or a
+  legal hold); an explicit `null` version id is refused. Only the daemon's
+  own lifecycle transition and cloud restore (which keep the version's
+  attributes) set `meta.objlock_bin_rewrite`; no request can set it.
+  radosgw-admin (`admin_tool()`) may.
+- `RGWRados::Object::Delete::delete_obj()`: a delete marker with an explicit
+  version id (`marker_version_id`) may not take the id of a version with
+  data (index entry that is not a delete marker, or a head object), nor
+  `null`.
+
+Multisite is not supported for lock buckets beyond this: a peer that
+re-fetches a version that already exists here is refused.
+
+## Lock bombs
+
+- `rgw_nk_objlock_max_days` (int, default 3650, 1..36500): the longest
+  default retention anyone may set or raise to, system keys included. Only
+  the cluster root changes it:
+  `ceph config set client.rgw rgw_nk_objlock_max_days <days> --force`
+  (`--force` because the monitors run the upstream image and don't know the
+  option). The option is compiled into libceph-common, so the nk image ships
+  its libceph-common.so.2 (built from this tree) next to radosgw. A radosgw
+  that runs against a libceph-common without the option, or reads a value
+  outside 1..36500, uses 3650; it never aborts on it.
+- Retention set on single versions: within now + N (+15 min) for everyone,
+  system requests included; in a lock bucket without a default rule:
+  clients none, system requests within now + `rgw_nk_objlock_max_days`.
+- System requests can't write data into lock buckets at all (quota doesn't
+  apply to system requests upstream, so this also closes "fill the cluster
+  with undeletable data").
+
+## NodeKeeper: what it needs, and the operator key (design, 12-26)
+
+What NK does on a lock bucket:
+
+| Need | How |
+|---|---|
+| create a tenant's lock bucket with a default rule | S3 as operator: PUT bucket with `x-amz-bucket-object-lock-enabled` + PUT `?object-lock` (system key + `rgwx-uid=<tenant>`) |
+| raise N | S3 as operator: PUT `?object-lock` |
+| set / remove the keep-period lifecycle rule | S3 as operator: PUT / DELETE `?lifecycle` (tenants are refused) |
+| extend retention (s3guard renewal, off by default) | S3 with the **tenant's** key: PUT `?retention&versionId` (within now + N) |
+| users, keys, quota, stats, bucket stats, purge on bucket removal | `radosgw-admin` (no S3 key) |
+
+radosgw-admin has no command for object lock or lifecycle configuration,
+and buckets are only created through S3, so the first three need an
+operator S3 key. NK holds **no long-lived system key anywhere** (not in its
+database, not on the master, not on nodes):
+
+1. per operator operation, the Ceph node creates a fresh system user with
+   `radosgw-admin user create --uid nk-op-<random> --system` (through
+   `cephadm shell`, output into a one-time 0600 file as for tenant keys,
+   never on stdout / journald);
+2. the key lives only in process memory (or a 0600 tmpfs file) on that node
+   for that one operation; it never enters job envelopes, job output, logs
+   or argv;
+3. right after the operation, also on failure: `radosgw-admin user rm --uid
+   nk-op-<random>`; on the next start NK removes any leftover `nk-op-*`
+   user;
+4. if the key leaks during its lifetime anyway, the allowlists above apply:
+   it can read, create new lock buckets, raise N up to the cluster cap,
+   extend locks within N and set bin-cleaning lifecycle rules. It cannot
+   delete, shorten, unlock, rewrite or hide locked data, write data into a
+   lock bucket, or plant a lock longer than `rgw_nk_objlock_max_days`.
 
 ## Build / tests
 

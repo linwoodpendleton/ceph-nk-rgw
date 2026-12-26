@@ -157,6 +157,23 @@ options:
   services:
   - rgw
   with_legacy: true
+- name: rgw_nk_objlock_max_days
+  type: int
+  level: advanced
+  desc: NodeKeeper object lock recycle bin, the longest default retention
+    (in days) of an object lock bucket
+  long_desc: The default retention of an object lock bucket can never be lowered
+    again, so a long one is permanent. Setting or raising it above this many
+    days (Years count as 365 days) is refused for every key that reaches the
+    radosgw daemon, the operator's system keys included; a rule that is not
+    changed is accepted. Retention set on single versions by system requests
+    is capped the same way where the bucket has no default retention. Only
+    the cluster root can change this setting (ceph config set).
+  default: 3650
+  min: 1
+  max: 36500
+  services:
+  - rgw
 - name: rgw_max_attr_name_len
   type: size
   level: advanced

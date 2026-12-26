@@ -860,6 +860,11 @@ public:
         bool keep_tail;
         bool completeMultipart;
         bool appendable;
+        /* object lock recycle bin: an in-process rewrite of an existing
+         * version that keeps its attributes (lifecycle transition, restore
+         * from a cloud tier); set by the daemon's own code only, never from
+         * a request (rgw::objlock_bin::version_rewrite_refused()) */
+        bool objlock_bin_rewrite = false;
 
         MetaParams() : mtime(NULL), rmattrs(NULL), data(NULL), manifest(NULL), ptag(NULL),
                  remove_objs(NULL), category(RGWObjCategory::Main), flags(0),
@@ -1297,7 +1302,8 @@ public:
                rgw::sal::DataProcessorFactory *dp_factory,
                const DoutPrefixProvider *dpp,
                optional_yield y,
-               bool log_op = true);
+               bool log_op = true,
+               bool objlock_bin_rewrite = false);
 
   int transition_obj(RGWObjectCtx& obj_ctx,
                      RGWBucketInfo& bucket_info,
@@ -1518,6 +1524,26 @@ int restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
                                   bool* promotes,
                                   std::optional<std::string>* extended_instance,
                                   optional_yield y);
+  /* -EACCES if writing version `obj` (its instance) is refused in an
+   * object lock bucket: it exists (and is locked, or the bucket has a bin),
+   * or it is an explicit "null" (rgw::objlock_bin::version_rewrite_refused) */
+  int objlock_bin_guard_version_write(const DoutPrefixProvider *dpp,
+                                      const RGWBucketInfo& bucket_info,
+                                      const rgw_obj& obj, optional_yield y);
+  /* -EACCES if a delete marker may not take version id `marker` (its
+   * instance) in an object lock bucket: a version with data has that id
+   * (rgw::objlock_bin::marker_version_refused) */
+  int objlock_bin_guard_marker_version(const DoutPrefixProvider *dpp,
+                                       const RGWBucketInfo& bucket_info,
+                                       const rgw_obj& marker,
+                                       const std::string& marker_version_id,
+                                       optional_yield y);
+  /* does the head object of version `obj` exist, and is it locked
+   * (retention running or legal hold on)? read afresh */
+  int objlock_bin_read_version(const DoutPrefixProvider *dpp,
+                               const RGWBucketInfo& bucket_info,
+                               const rgw_obj& obj, bool* exists, bool* locked,
+                               optional_yield y);
   /* -EACCES if version `obj` is COMPLIANCE locked now (read afresh) */
   int objlock_bin_refuse_locked(const DoutPrefixProvider *dpp,
                                 RGWObjectCtx& obj_ctx,

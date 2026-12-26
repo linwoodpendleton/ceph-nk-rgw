@@ -201,11 +201,23 @@ TEST(ObjlockBin, ClientRetentionRefused)
       now + 1h, now, skew));
   EXPECT_NE(nullptr, bin::client_retention_refused(true, lock_no_rule(), false,
       now + std::chrono::days(365 * 200), now, skew));
-  // the operator: anything
-  EXPECT_EQ(nullptr, bin::client_retention_refused(true, lock_no_rule(), true,
+  // the operator (review 8085640514 follow-up: a leaked operator key must
+  // not plant lock bombs either): within N where there is a default rule,
+  // within rgw_nk_objlock_max_days where there is none
+  EXPECT_NE(nullptr, bin::client_retention_refused(true, lock_no_rule(), true,
       now + std::chrono::days(365 * 200), now, skew));
+  EXPECT_NE(nullptr, bin::client_retention_refused(true, l, true,
+      now + std::chrono::days(365 * 200), now, skew));
+  EXPECT_NE(nullptr, bin::client_retention_refused(true, l, true,
+      now + std::chrono::days(30) + 16min, now, skew, 3650));
   EXPECT_EQ(nullptr, bin::client_retention_refused(true, l, true,
-      now + std::chrono::days(365 * 200), now, skew));
+      now + std::chrono::days(30), now, skew, 3650));
+  EXPECT_EQ(nullptr, bin::client_retention_refused(true, lock_no_rule(), true,
+      now + std::chrono::days(3650), now, skew, 3650));
+  EXPECT_NE(nullptr, bin::client_retention_refused(true, lock_no_rule(), true,
+      now + std::chrono::days(3651), now, skew, 3650));
+  EXPECT_NE(nullptr, bin::client_retention_refused(true, lock_no_rule(), true,
+      now + std::chrono::days(2), now, skew, 1));
   // buckets without object lock: S3 refuses lock headers there itself
   EXPECT_EQ(nullptr, bin::client_retention_refused(false, lock_no_rule(), false,
       now + std::chrono::days(365 * 200), now, skew));
@@ -594,4 +606,241 @@ TEST(ObjlockBin, ExpiryBlocked)
   EXPECT_TRUE(bin::expiry_blocked(nullptr, &on, now));
   EXPECT_TRUE(bin::expiry_blocked(&c_past, &on, now));
   EXPECT_FALSE(bin::expiry_blocked(nullptr, &off, now));
+}
+
+// review 8085640514 follow-up: raising N is capped by the cluster setting
+// rgw_nk_objlock_max_days (default 3650), for the operator as well
+TEST(ObjlockBin, OperatorRaiseCappedByClusterSetting)
+{
+  constexpr int cap = 3650;
+  EXPECT_EQ(nullptr, bin::lock_config_change_refused(lock_no_rule(),
+      lock_days(3650, "COMPLIANCE"), true, cap));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(lock_no_rule(),
+      lock_days(3651, "COMPLIANCE"), true, cap));
+  EXPECT_EQ(nullptr, bin::lock_config_change_refused(lock_no_rule(),
+      lock_years(10), true, cap));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(lock_no_rule(),
+      lock_years(11), true, cap));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(lock_no_rule(),
+      lock_years(100), true, cap));
+  const auto cur = lock_days(30, "COMPLIANCE");
+  EXPECT_EQ(nullptr, bin::lock_config_change_refused(cur,
+      lock_days(365, "COMPLIANCE"), true, cap));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(cur,
+      lock_days(36500, "COMPLIANCE"), true, cap));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(cur, lock_years(100),
+      true, cap));
+  // a smaller cap set by the cluster root
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(cur,
+      lock_days(31, "COMPLIANCE"), true, 30));
+  // a rule set before the cap (or before a lower cap) is kept: the same
+  // rule again is accepted, any change must still not lower it and is
+  // above the cap, so refused
+  const auto old = lock_days(5000, "COMPLIANCE");
+  EXPECT_EQ(nullptr, bin::lock_config_change_refused(old,
+      lock_days(5000, "COMPLIANCE"), true, cap));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(old,
+      lock_days(5001, "COMPLIANCE"), true, cap));
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(old,
+      lock_days(30, "COMPLIANCE"), true, cap));
+  // clients: still never
+  EXPECT_NE(nullptr, bin::lock_config_change_refused(cur,
+      lock_days(31, "COMPLIANCE"), false, cap));
+  EXPECT_FALSE(bin::default_retention_exceeds(lock_no_rule(), 1));
+  EXPECT_TRUE(bin::default_retention_exceeds(lock_years(1), 364));
+  EXPECT_FALSE(bin::default_retention_exceeds(lock_years(1), 365));
+}
+
+static bin::SysRequestView sysreq(bool lock, bool read_only, RGWOpType t,
+                                  bool multisite,
+                                  std::vector<std::string> params = {})
+{
+  bin::SysRequestView v;
+  v.lock_bucket = lock;
+  v.read_only = read_only;
+  v.op_type = t;
+  v.multisite = multisite;
+  v.params = std::move(params);
+  return v;
+}
+
+// review 8085640514: rgwx-* parameters of system requests are an allowlist
+TEST(ObjlockBin, SysRequestParamsAllowlist)
+{
+  std::string p;
+  // rgwx-uid: always
+  EXPECT_EQ(nullptr, bin::sys_request_refused(
+      sysreq(true, false, RGW_OP_PUT_LC, false, {"rgwx-uid"}), false));
+  EXPECT_EQ(nullptr, bin::sys_request_refused(
+      sysreq(false, false, RGW_OP_PUT_OBJ, false, {"rgwx-uid"}), false));
+  // single site: nothing else, any bucket, any method
+  for (const char* name : {"rgwx-version-id", "rgwx-versioned-epoch",
+                           "rgwx-source-zone", "rgwx-copy-if-newer",
+                           "rgwx-zonegroup", "rgwx-bucket-instance",
+                           "rgwx-perm-check-uid", "rgwx-prepend-metadata",
+                           "rgwx-stat", "rgwx-sync-manifest",
+                           "rgwx-skip-decrypt", "rgwx-no-precondition-error",
+                           "rgwx-something-new"}) {
+    for (bool lock : {true, false}) {
+      for (bool ro : {true, false}) {
+        p.clear();
+        EXPECT_NE(nullptr, bin::sys_request_refused(
+            sysreq(lock, ro, ro ? RGW_OP_GET_OBJ : RGW_OP_PUT_OBJ, false,
+                   {"rgwx-uid", name}), false, &p)) << name;
+        EXPECT_EQ(name, p);
+      }
+    }
+  }
+  // the reviewer's four write paths, on a single site lock bucket
+  for (auto t : {RGW_OP_PUT_OBJ, RGW_OP_COPY_OBJ,
+                 RGW_OP_COMPLETE_MULTIPART, RGW_OP_DELETE_OBJ}) {
+    EXPECT_NE(nullptr, bin::sys_request_refused(
+        sysreq(true, false, t, false, {"rgwx-version-id"}), false));
+    EXPECT_NE(nullptr, bin::sys_request_refused(
+        sysreq(true, false, t, false, {"rgwx-version-id",
+                                       "rgwx-versioned-epoch"}), false));
+  }
+  // multisite, bucket without object lock: as upstream
+  EXPECT_EQ(nullptr, bin::sys_request_refused(
+      sysreq(false, false, RGW_OP_PUT_OBJ, true,
+             {"rgwx-version-id", "rgwx-versioned-epoch"}), false));
+  // multisite, object lock bucket: zonegroup; read-side sync params on reads
+  EXPECT_EQ(nullptr, bin::sys_request_refused(
+      sysreq(true, true, RGW_OP_GET_OBJ, true,
+             {"rgwx-uid", "rgwx-perm-check-uid", "rgwx-prepend-metadata",
+              "rgwx-stat", "rgwx-sync-manifest", "rgwx-sync-cloudtiered",
+              "rgwx-skip-decrypt", "rgwx-if-not-replicated-to",
+              "rgwx-bucket-instance", "rgwx-zonegroup"}), false));
+  EXPECT_EQ(nullptr, bin::sys_request_refused(
+      sysreq(true, false, RGW_OP_PUT_LC, true, {"rgwx-zonegroup"}), false));
+  EXPECT_NE(nullptr, bin::sys_request_refused(
+      sysreq(true, false, RGW_OP_PUT_LC, true, {"rgwx-stat"}), false));
+  for (const char* name : {"rgwx-version-id", "rgwx-versioned-epoch",
+                           "rgwx-source-zone", "rgwx-copy-if-newer",
+                           "rgwx-no-precondition-error", "rgwx-new"}) {
+    EXPECT_NE(nullptr, bin::sys_request_refused(
+        sysreq(true, false, RGW_OP_PUT_OBJ, true, {name}), false)) << name;
+    EXPECT_NE(nullptr, bin::sys_request_refused(
+        sysreq(true, true, RGW_OP_GET_OBJ, true, {name}), false)) << name;
+  }
+  // radosgw-admin never goes through here
+  EXPECT_EQ(nullptr, bin::sys_request_refused(
+      sysreq(true, false, RGW_OP_PUT_OBJ, false, {"rgwx-version-id"}), true));
+}
+
+// review 8085640514 follow-up: what a system request may do to an object
+// lock bucket is an allowlist (reads and NK's operator settings)
+TEST(ObjlockBin, SysRequestOpsOnLockBucket)
+{
+  // reads
+  for (auto t : {RGW_OP_GET_OBJ, RGW_OP_LIST_BUCKET, RGW_OP_STAT_BUCKET,
+                 RGW_OP_GET_BUCKET_OBJ_LOCK, RGW_OP_GET_LC,
+                 RGW_OP_GET_OBJ_RETENTION, RGW_OP_UNKNOWN}) {
+    EXPECT_EQ(nullptr, bin::sys_request_refused(
+        sysreq(true, true, t, false, {"rgwx-uid"}), false));
+  }
+  // the operator's settings
+  for (auto t : {RGW_OP_PUT_BUCKET_OBJ_LOCK, RGW_OP_PUT_LC, RGW_OP_DELETE_LC,
+                 RGW_OP_PUT_OBJ_RETENTION, RGW_OP_DELETE_BUCKET}) {
+    EXPECT_EQ(nullptr, bin::sys_request_refused(
+        sysreq(true, false, t, false, {"rgwx-uid"}), false));
+  }
+  // everything else, even without any rgwx-* parameter
+  for (auto t : {RGW_OP_PUT_OBJ, RGW_OP_POST_OBJ, RGW_OP_COPY_OBJ,
+                 RGW_OP_INIT_MULTIPART, RGW_OP_COMPLETE_MULTIPART,
+                 RGW_OP_ABORT_MULTIPART, RGW_OP_DELETE_OBJ,
+                 RGW_OP_DELETE_MULTI_OBJ, RGW_OP_PUT_ACLS,
+                 RGW_OP_PUT_BUCKET_POLICY, RGW_OP_DELETE_BUCKET_POLICY,
+                 RGW_OP_PUT_OBJ_TAGGING, RGW_OP_DELETE_OBJ_TAGGING,
+                 RGW_OP_PUT_OBJ_LEGAL_HOLD, RGW_OP_SET_BUCKET_VERSIONING,
+                 RGW_OP_CREATE_BUCKET, RGW_OP_PUT_BUCKET_REPLICATION,
+                 RGW_OP_PUT_METADATA_OBJECT, RGW_OP_RESTORE_OBJ,
+                 RGW_OP_UNKNOWN}) {
+    EXPECT_NE(nullptr, bin::sys_request_refused(
+        sysreq(true, false, t, false), false)) << t;
+    EXPECT_NE(nullptr, bin::sys_request_refused(
+        sysreq(true, false, t, true), false)) << t;
+  }
+  // buckets without object lock (and new buckets: CreateBucket): unchanged
+  for (auto t : {RGW_OP_PUT_OBJ, RGW_OP_DELETE_OBJ, RGW_OP_CREATE_BUCKET,
+                 RGW_OP_PUT_BUCKET_OBJ_LOCK}) {
+    EXPECT_EQ(nullptr, bin::sys_request_refused(
+        sysreq(false, false, t, false, {"rgwx-uid"}), false));
+  }
+  EXPECT_EQ(nullptr, bin::sys_request_refused(
+      sysreq(true, false, RGW_OP_PUT_OBJ, false), true));
+}
+
+TEST(ObjlockBin, LockLifecycleOnlyCleansTheBin)
+{
+  EXPECT_EQ(nullptr, bin::lock_lifecycle_refused({}, false));
+  bin::LcRuleView noncur; // NoncurrentVersionExpiration, delete markers, mpu
+  EXPECT_EQ(nullptr, bin::lock_lifecycle_refused({noncur, noncur}, false));
+  bin::LcRuleView cur;
+  cur.current_expiration = true;
+  EXPECT_NE(nullptr, bin::lock_lifecycle_refused({noncur, cur}, false));
+  bin::LcRuleView tr;
+  tr.transition = true;
+  EXPECT_NE(nullptr, bin::lock_lifecycle_refused({tr}, false));
+  EXPECT_EQ(nullptr, bin::lock_lifecycle_refused({cur, tr}, true));
+}
+
+// review 8085640514 #2: the RADOS layer never writes an existing version of
+// an object lock bucket again
+TEST(ObjlockBin, VersionRewriteRefused)
+{
+  bin::VersionWriteView v;
+  v.lock_enabled = true;
+  v.bin_active = true;
+  v.instance = "v0";
+  v.exists = true;
+  v.locked = true;
+  EXPECT_NE(nullptr, bin::version_rewrite_refused(v, false));
+  // the daemon's own transition / restore, radosgw-admin
+  v.inprocess_rewrite = true;
+  EXPECT_EQ(nullptr, bin::version_rewrite_refused(v, false));
+  v.inprocess_rewrite = false;
+  EXPECT_EQ(nullptr, bin::version_rewrite_refused(v, true));
+  // a bin bucket: also when the lock ran out (the current version is
+  // rewritten in place without going through the bin)
+  v.locked = false;
+  EXPECT_NE(nullptr, bin::version_rewrite_refused(v, false));
+  // a lock bucket without a default rule: only locked versions
+  v.bin_active = false;
+  EXPECT_EQ(nullptr, bin::version_rewrite_refused(v, false));
+  v.locked = true;
+  EXPECT_NE(nullptr, bin::version_rewrite_refused(v, false));
+  // a new version id
+  v.exists = false;
+  v.bin_active = true;
+  EXPECT_EQ(nullptr, bin::version_rewrite_refused(v, false));
+  // explicit null version
+  v.instance = "null";
+  EXPECT_NE(nullptr, bin::version_rewrite_refused(v, false));
+  // the null version written by the daemon (versioning suspended): no instance
+  v.instance = "";
+  v.exists = true;
+  EXPECT_EQ(nullptr, bin::version_rewrite_refused(v, false));
+  // buckets without object lock: as upstream
+  v.lock_enabled = false;
+  v.instance = "v0";
+  EXPECT_EQ(nullptr, bin::version_rewrite_refused(v, false));
+
+  RGWObjectRetention g_future("GOVERNANCE", now + 1h);
+  RGWObjectRetention c_past("COMPLIANCE", now - 1h);
+  RGWObjectLegalHold on("ON");
+  EXPECT_TRUE(bin::version_locked(&g_future, nullptr, now));
+  EXPECT_FALSE(bin::version_locked(&c_past, nullptr, now));
+  EXPECT_TRUE(bin::version_locked(&c_past, &on, now));
+  EXPECT_FALSE(bin::version_locked(nullptr, nullptr, now));
+}
+
+TEST(ObjlockBin, MarkerVersionRefused)
+{
+  EXPECT_EQ(nullptr, bin::marker_version_refused(true, "", true, false));
+  EXPECT_EQ(nullptr, bin::marker_version_refused(true, "newid", false, false));
+  EXPECT_NE(nullptr, bin::marker_version_refused(true, "v1", true, false));
+  EXPECT_NE(nullptr, bin::marker_version_refused(true, "null", false, false));
+  EXPECT_EQ(nullptr, bin::marker_version_refused(true, "v1", true, true));
+  EXPECT_EQ(nullptr, bin::marker_version_refused(false, "v1", true, false));
 }

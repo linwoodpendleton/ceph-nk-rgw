@@ -162,6 +162,44 @@ bool rate_limit(rgw::sal::Driver* driver, req_state* s) {
   return (limit_user || limit_bucket);
 }
 
+/* object lock recycle bin (NK): a system request (NK's short-lived operator
+ * key, a multisite peer) is an allowlist: the rgwx-* parameters it may
+ * carry, and what it may do to an object lock bucket
+ * (rgw::objlock_bin::sys_request_refused(), review 8085640514). Checked
+ * twice: before anything reads the request's parameters (the bucket is not
+ * loaded yet, so only the parameters a zone never accepts are refused) and
+ * once the bucket is loaded, before the op runs any of its code. */
+static int nk_sys_request_gate(RGWOp* op, req_state* s,
+                               rgw::sal::Driver* driver, bool bucket_loaded)
+{
+  if (!s->system_request) {
+    return 0;
+  }
+  rgw::objlock_bin::SysRequestView v;
+  v.lock_bucket = bucket_loaded && !rgw::sal::Bucket::empty(s->bucket.get()) &&
+                  s->bucket_exists &&
+                  s->bucket->get_info().obj_lock_enabled();
+  v.read_only = s->op == OP_GET || s->op == OP_HEAD || s->op == OP_OPTIONS;
+  v.op_type = op->get_type();
+  v.multisite = rgw_nk_zone_multisite(driver);
+  for (const auto& [name, val] : s->info.args.get_sys_params()) {
+    v.params.push_back(name);
+  }
+  std::string param;
+  const char* why = rgw::objlock_bin::sys_request_refused(
+      v, rgw::objlock_bin::admin_tool(), &param);
+  if (!why) {
+    return 0;
+  }
+  ldpp_dout(op, 1) << "NOTICE: system request refused: "
+      << (s->info.method ? s->info.method : "?") << " "
+      << s->info.request_uri << " op=" << op->name()
+      << (param.empty() ? "" : " param=") << param << ": " << why << dendl;
+  s->err.message = param.empty() ? std::string(why)
+                                 : std::string(why) + ": " + param;
+  return -EACCES;
+}
+
 int rgw_process_authenticated(RGWHandler_REST * const handler,
                               RGWOp *& op,
                               RGWRequest * const req,
@@ -170,8 +208,13 @@ int rgw_process_authenticated(RGWHandler_REST * const handler,
                               rgw::sal::Driver* driver,
                               const bool skip_retarget)
 {
+  int ret = nk_sys_request_gate(op, s, driver, false);
+  if (ret < 0) {
+    return ret;
+  }
+
   ldpp_dout(op, 2) << "init permissions" << dendl;
-  int ret = handler->init_permissions(op, y);
+  ret = handler->init_permissions(op, y);
   if (ret < 0) {
     return ret;
   }
@@ -194,6 +237,11 @@ int rgw_process_authenticated(RGWHandler_REST * const handler,
   /* If necessary extract object ACL and put them into req_state. */
   ldpp_dout(op, 2) << "reading permissions" << dendl;
   ret = handler->read_permissions(op, y);
+  if (ret < 0) {
+    return ret;
+  }
+
+  ret = nk_sys_request_gate(op, s, driver, true);
   if (ret < 0) {
     return ret;
   }

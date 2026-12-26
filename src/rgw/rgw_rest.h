@@ -657,6 +657,11 @@ public:
   bool find_resource_of(const RGWRESTMgr* m, std::string* resource) const;
 };
 
+/* object lock recycle bin (NK): does this zone sync with other zones (in
+ * its zonegroup) or other zonegroups (in its period)? false for a single
+ * site zone and for stores other than RADOS. */
+bool rgw_nk_zone_multisite(rgw::sal::Driver* driver);
+
 class RGWLibIO;
 class RGWRestfulIO;
 

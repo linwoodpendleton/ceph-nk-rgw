@@ -2346,7 +2346,7 @@ static std::string_view nk_op_name(http_op op)
  * zonegroup) or other zonegroups (in its period)? Only then are the
  * multisite sync endpoints of the admin REST API accepted. Not a RADOS
  * store: no. */
-static bool nk_zone_multisite(rgw::sal::Driver* driver)
+bool rgw_nk_zone_multisite(rgw::sal::Driver* driver)
 {
   auto* rados = dynamic_cast<rgw::sal::RadosStore*>(driver);
   if (!rados || !rados->svc() || !rados->svc()->zone) {
@@ -2417,7 +2417,7 @@ RGWHandler_REST* RGWREST::get_handler(
     v.method = nk_op_name(s->op);
     v.bucket_index = s->info.args.exists("index") ||
                      s->info.args.sub_resource_exists("index");
-    v.multisite = nk_zone_multisite(driver);
+    v.multisite = rgw_nk_zone_multisite(driver);
     if (const char* why = rgw::objlock_bin::admin_rest_refused(
             v, rgw::objlock_bin::admin_tool())) {
       ldpp_dout(s, 1) << "NOTICE: admin API request refused: "

@@ -187,6 +187,11 @@ class AtomicObjectProcessor : public ManifestObjectProcessor {
       olh_epoch(olh_epoch), unique_tag(unique_tag)
   {}
 
+  /* object lock recycle bin: this processor rewrites an existing version
+   * in-process (lifecycle transition, restore from a cloud tier); see
+   * RGWRados::Object::Write::MetaParams::objlock_bin_rewrite */
+  bool objlock_bin_rewrite = false;
+
   // prepare a trivial manifest
   int prepare(optional_yield y) override;
   // write the head object atomically in a bucket index transaction

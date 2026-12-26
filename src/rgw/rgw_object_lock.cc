@@ -236,9 +236,29 @@ bool lowers_default_retention(const RGWObjectLock& cur,
   return default_period_seconds(next) < default_period_seconds(cur);
 }
 
+bool default_retention_exceeds(const RGWObjectLock& lock, int max_days)
+{
+  if (!lock.has_rule()) {
+    return false;
+  }
+  const int64_t limit = std::max(max_days, 0);
+  if (int days = lock.get_days(); days > 0) {
+    return days > limit;
+  }
+  return int64_t(std::max(lock.get_years(), 0)) * 365 > limit;
+}
+
+/* the same rule again (period and mode)? */
+static bool same_rule(const RGWObjectLock& a, const RGWObjectLock& b)
+{
+  return a.has_rule() && b.has_rule() && a.get_mode() == b.get_mode() &&
+         a.get_days() == b.get_days() && a.get_years() == b.get_years();
+}
+
 const char* lock_config_change_refused(const RGWObjectLock& cur,
                                        const RGWObjectLock& next,
-                                       bool system_request)
+                                       bool system_request,
+                                       int max_days)
 {
   if (!system_request) {
     return "the object lock configuration can only be set by the operator";
@@ -246,6 +266,10 @@ const char* lock_config_change_refused(const RGWObjectLock& cur,
   if (default_retention_too_long(next)) {
     return "the default retention period can be at most 36500 days or "
         "100 years";
+  }
+  if (default_retention_exceeds(next, max_days) && !same_rule(cur, next)) {
+    return "the default retention period is longer than this cluster "
+        "allows (rgw_nk_objlock_max_days)";
   }
   if (!cur.has_rule()) {
     return nullptr; /* no default retention yet: setting one is allowed */
@@ -277,18 +301,28 @@ const char* client_retention_refused(bool lock_enabled,
                                      bool system_request,
                                      ceph::real_time until,
                                      ceph::real_time now,
-                                     ceph::timespan slack)
+                                     ceph::timespan slack,
+                                     int max_days)
 {
-  if (system_request || !lock_enabled) {
+  if (!lock_enabled) {
     return nullptr;
   }
-  if (!lock.has_rule()) {
+  if (lock.has_rule()) {
+    if (!retention_within_default(lock, until, now, slack)) {
+      return "retain-until date is later than the bucket's default retention "
+          "period allows";
+    }
+    return nullptr;
+  }
+  if (!system_request) {
     return "this object lock bucket has no default retention yet; only the "
         "operator can set a retention in it";
   }
-  if (!retention_within_default(lock, until, now, slack)) {
-    return "retain-until date is later than the bucket's default retention "
-        "period allows";
+  const auto limit = add_saturated(
+      add_saturated(now, std::chrono::days(std::max(max_days, 0))), slack);
+  if (until > limit) {
+    return "retain-until date is later than this cluster allows "
+        "(rgw_nk_objlock_max_days)";
   }
   return nullptr;
 }
@@ -430,6 +464,140 @@ const char* sys_bucket_instance_refused(bool has_bucket_instance,
 {
   if (has_bucket_instance && !read_only_method && !admin_tool) {
     return "rgwx-bucket-instance is only accepted for reads";
+  }
+  return nullptr;
+}
+
+/* read-side parameters multisite data / metadata sync sends with GET and
+ * HEAD requests to a peer zone (RGWRESTConn, rgw_rest_conn.cc) */
+static bool sync_read_param(std::string_view p)
+{
+  static constexpr std::string_view read_params[] = {
+    "rgwx-bucket-instance", "rgwx-perm-check-uid", "rgwx-prepend-metadata",
+    "rgwx-stat", "rgwx-sync-manifest", "rgwx-sync-cloudtiered",
+    "rgwx-skip-decrypt", "rgwx-if-not-replicated-to",
+  };
+  for (auto r : read_params) {
+    if (p == r) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* the operator's settings of an object lock bucket (see SysRequestView) */
+static bool sys_operator_op(RGWOpType t)
+{
+  switch (t) {
+  case RGW_OP_PUT_BUCKET_OBJ_LOCK:
+  case RGW_OP_PUT_LC:
+  case RGW_OP_DELETE_LC:
+  case RGW_OP_PUT_OBJ_RETENTION:
+  case RGW_OP_DELETE_BUCKET:
+    return true;
+  default:
+    return false;
+  }
+}
+
+const char* sys_request_refused(const SysRequestView& v, bool admin_tool,
+                                std::string* param)
+{
+  if (admin_tool) {
+    return nullptr;
+  }
+  for (const auto& p : v.params) {
+    if (p == "rgwx-uid") {
+      continue;
+    }
+    if (!v.multisite) {
+      if (param) {
+        *param = p;
+      }
+      return "a system request may not carry this rgwx-* parameter on a "
+          "single site zone (only rgwx-uid)";
+    }
+    if (!v.lock_bucket) {
+      continue; /* multisite, no object lock: as upstream */
+    }
+    if (p == "rgwx-zonegroup" || (v.read_only && sync_read_param(p))) {
+      continue;
+    }
+    if (param) {
+      *param = p;
+    }
+    return "a system request may not carry this rgwx-* parameter for an "
+        "object lock bucket";
+  }
+  if (!v.lock_bucket || v.read_only || sys_operator_op(v.op_type)) {
+    return nullptr;
+  }
+  return "a system request may only read an object lock bucket or change "
+      "the operator's settings (object lock rule, lifecycle, retention "
+      "extension, removing it when empty)";
+}
+
+const char* lock_lifecycle_refused(const std::vector<LcRuleView>& rules,
+                                   bool admin_tool)
+{
+  if (admin_tool) {
+    return nullptr;
+  }
+  for (const auto& r : rules) {
+    if (r.current_expiration) {
+      return "a lifecycle rule of an object lock bucket may not expire "
+          "current versions (only NoncurrentVersionExpiration, "
+          "ExpiredObjectDeleteMarker and AbortIncompleteMultipartUpload)";
+    }
+    if (r.transition) {
+      return "a lifecycle rule of an object lock bucket may not transition "
+          "versions to another storage class";
+    }
+  }
+  return nullptr;
+}
+
+bool version_locked(const RGWObjectRetention* retention,
+                    const RGWObjectLegalHold* legal_hold, ceph::real_time now)
+{
+  return expiry_blocked(retention, legal_hold, now);
+}
+
+const char* version_rewrite_refused(const VersionWriteView& v, bool admin_tool)
+{
+  if (admin_tool || !v.lock_enabled || v.instance.empty() ||
+      v.inprocess_rewrite) {
+    return nullptr;
+  }
+  if (v.instance == "null") {
+    return "an object lock bucket doesn't accept writes to an explicit null "
+        "version id";
+  }
+  if (!v.exists) {
+    return nullptr;
+  }
+  if (v.bin_active) {
+    return "a version of an object lock bucket can't be written again";
+  }
+  if (v.locked) {
+    return "a locked version can't be written again";
+  }
+  return nullptr;
+}
+
+const char* marker_version_refused(bool lock_enabled,
+                                   std::string_view marker_version_id,
+                                   bool data_version_exists, bool admin_tool)
+{
+  if (admin_tool || !lock_enabled || marker_version_id.empty()) {
+    return nullptr;
+  }
+  if (marker_version_id == "null") {
+    return "an object lock bucket doesn't accept a delete marker with the "
+        "null version id";
+  }
+  if (data_version_exists) {
+    return "a delete marker can't take the version id of an existing version";
   }
   return nullptr;
 }

@@ -3296,6 +3296,22 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     return r;
   }
 
+  /* object lock recycle bin: an existing version of an object lock bucket
+   * is never written again, whatever set the instance (review 8085640514:
+   * rgwx-version-id on PUT / COPY / CompleteMultipart); only the daemon's
+   * own transition / restore rewrite one (meta.objlock_bin_rewrite).
+   * Read afresh: with assume_noent the state above was not read. */
+  if (target->get_bucket_info().obj_lock_enabled() &&
+      !obj.key.instance.empty() && !meta.objlock_bin_rewrite &&
+      !rgw::objlock_bin::admin_tool()) {
+    r = store->objlock_bin_guard_version_write(rctx.dpp,
+                                               target->get_bucket_info(), obj,
+                                               rctx.y);
+    if (r < 0) {
+      return r;
+    }
+  }
+
   /* object lock recycle bin: lock the version this write is about to make
    * noncurrent before anything is written (see objlock_bin_protect_current) */
   bool bin_promotes = false;
@@ -5332,7 +5348,8 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
                rgw::sal::DataProcessorFactory *dp_factory,
                const DoutPrefixProvider *dpp,
                optional_yield y,
-               bool log_op)
+               bool log_op,
+               bool objlock_bin_rewrite)
 {
   string tag;
   append_rand_alpha(cct, tag, tag, 32);
@@ -5343,6 +5360,7 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
   AtomicObjectProcessor aoproc(aio.get(), this, dest_bucket_info,
                                &dest_placement, owner,
                                obj_ctx, dest_obj, olh_epoch, tag, dpp, y, no_trace);
+  aoproc.objlock_bin_rewrite = objlock_bin_rewrite;
 
   DataProcessorFilter aoproc_filter(&aoproc);
   RGWGetObj_Filter *filter = &aoproc_filter;
@@ -5507,7 +5525,8 @@ int RGWRados::transition_obj(RGWObjectCtx& obj_ctx,
                       nullptr, /* dp_factory */
                       dpp,
                       y,
-                      log_op);
+                      log_op,
+                      true /* objlock_bin_rewrite: keeps the attributes */);
   if (ret < 0) {
     return ret;
   }
@@ -5548,6 +5567,9 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
   uint64_t olh_epoch = 0; // read it from attrs fetched from cloud below
   rgw::putobj::AtomicObjectProcessor processor(aio.get(), this, dest_bucket_info, nullptr,
                                   owner, obj_ctx, dest_obj_bi, olh_epoch, tag, dpp, y, no_trace);
+  /* object lock recycle bin: restoring a cloud-tiered version rewrites it
+   * in-process */
+  processor.objlock_bin_rewrite = true;
  
   void (*progress_cb)(off_t, void *) = NULL;
   void *progress_data = NULL;
@@ -6498,6 +6520,20 @@ int RGWRados::Object::Delete::delete_obj(optional_yield y,
         }
       } else if ((params.versioning_status & BUCKET_VERSIONS_SUSPENDED) == 0) {
 	store->gen_rand_obj_instance_name(&marker);
+      }
+
+      /* object lock recycle bin: a delete marker linked under the id of an
+       * existing version replaces its index entry and removes its head
+       * object (review 8085640514: DELETE ?rgwx-version-id=<version>) */
+      if (explicit_marker_version &&
+          target->get_bucket_info().obj_lock_enabled() &&
+          !params.objlock_bin_bypass && !rgw::objlock_bin::admin_tool()) {
+        int r = store->objlock_bin_guard_marker_version(
+            dpp, target->get_bucket_info(), marker, params.marker_version_id,
+            y);
+        if (r < 0) {
+          return r;
+        }
       }
 
       result.version_id = marker.key.instance;
@@ -9773,6 +9809,118 @@ int RGWRados::objlock_bin_extend(const DoutPrefixProvider *dpp,
         << version_obj << " r=" << r << dendl;
   }
   return r;
+}
+
+int RGWRados::objlock_bin_read_version(const DoutPrefixProvider *dpp,
+                                       const RGWBucketInfo& bucket_info,
+                                       const rgw_obj& obj, bool* exists,
+                                       bool* locked, optional_yield y)
+{
+  *exists = false;
+  *locked = false;
+  rgw_rados_ref ref;
+  int r = get_obj_head_ref(dpp, bucket_info, obj, &ref);
+  if (r < 0) {
+    return r;
+  }
+  std::map<std::string, bufferlist> attrs;
+  librados::ObjectReadOperation op;
+  op.getxattrs(&attrs, nullptr);
+  r = rgw_rados_operate(dpp, ref.ioctx, ref.obj.oid, std::move(op), nullptr, y);
+  if (r == -ENOENT) {
+    return 0;
+  }
+  if (r < 0) {
+    return r;
+  }
+  *exists = true;
+  std::optional<RGWObjectRetention> retention;
+  std::optional<RGWObjectLegalHold> legal_hold;
+  try {
+    if (auto it = attrs.find(RGW_ATTR_OBJECT_RETENTION); it != attrs.end()) {
+      retention.emplace();
+      auto bi = it->second.cbegin();
+      retention->decode(bi);
+    }
+    if (auto it = attrs.find(RGW_ATTR_OBJECT_LEGAL_HOLD); it != attrs.end()) {
+      legal_hold.emplace();
+      auto bi = it->second.cbegin();
+      legal_hold->decode(bi);
+    }
+  } catch (buffer::error&) {
+    /* can't tell: treat it as locked */
+    ldpp_dout(dpp, 0) << "ERROR: objlock bin: failed to decode the lock of "
+        << obj << dendl;
+    *locked = true;
+    return 0;
+  }
+  *locked = rgw::objlock_bin::version_locked(
+      retention ? &*retention : nullptr, legal_hold ? &*legal_hold : nullptr,
+      ceph::real_clock::now());
+  return 0;
+}
+
+int RGWRados::objlock_bin_guard_version_write(const DoutPrefixProvider *dpp,
+                                              const RGWBucketInfo& bucket_info,
+                                              const rgw_obj& obj,
+                                              optional_yield y)
+{
+  rgw::objlock_bin::VersionWriteView v;
+  v.lock_enabled = bucket_info.obj_lock_enabled();
+  v.bin_active = objlock_bin_active(bucket_info);
+  v.instance = obj.key.instance;
+  if (v.lock_enabled && !v.instance.empty() && v.instance != "null") {
+    int r = objlock_bin_read_version(dpp, bucket_info, obj, &v.exists,
+                                     &v.locked, y);
+    if (r < 0) {
+      return r;
+    }
+  }
+  if (const char* why = rgw::objlock_bin::version_rewrite_refused(
+          v, rgw::objlock_bin::admin_tool())) {
+    ldpp_dout(dpp, 1) << "NOTICE: objlock bin: refusing to write " << obj
+        << ": " << why << dendl;
+    return -EACCES;
+  }
+  return 0;
+}
+
+int RGWRados::objlock_bin_guard_marker_version(const DoutPrefixProvider *dpp,
+                                               const RGWBucketInfo& bucket_info,
+                                               const rgw_obj& marker,
+                                               const std::string& marker_version_id,
+                                               optional_yield y)
+{
+  bool data_version = false;
+  if (bucket_info.obj_lock_enabled() && !marker_version_id.empty() &&
+      marker_version_id != "null") {
+    rgw_bucket_dir_entry dirent;
+    int r = bi_get_instance(dpp, bucket_info, marker, &dirent, y);
+    if (r < 0 && r != -ENOENT) {
+      return r;
+    }
+    if (r == 0 && !dirent.is_delete_marker()) {
+      data_version = true;
+    }
+    if (!data_version) {
+      bool exists = false;
+      bool locked = false;
+      r = objlock_bin_read_version(dpp, bucket_info, marker, &exists, &locked,
+                                   y);
+      if (r < 0) {
+        return r;
+      }
+      data_version = exists;
+    }
+  }
+  if (const char* why = rgw::objlock_bin::marker_version_refused(
+          bucket_info.obj_lock_enabled(), marker_version_id, data_version,
+          rgw::objlock_bin::admin_tool())) {
+    ldpp_dout(dpp, 1) << "NOTICE: objlock bin: refusing a delete marker "
+        << marker << ": " << why << dendl;
+    return -EACCES;
+  }
+  return 0;
 }
 
 int RGWRados::objlock_bin_refuse_locked(const DoutPrefixProvider *dpp,

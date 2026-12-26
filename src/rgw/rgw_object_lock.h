@@ -6,7 +6,9 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 #include "common/ceph_time.h"
+#include "rgw_op_type.h"
 #include "common/iso_8601.h"
 #include "rgw_xml.h"
 
@@ -255,6 +257,11 @@ retention_when_noncurrent(const RGWObjectLock& lock,
 inline constexpr int max_default_days = 36500;
 inline constexpr int max_default_years = 100;
 
+/* The default of rgw_nk_objlock_max_days: the longest default retention the
+ * operator may set and the latest retain-until date it may give where a
+ * bucket has no rule. Used as is when the option can't be read. */
+inline constexpr int cluster_max_days = 3650;
+
 /* Is the default retention of `lock` longer than the limits above? Checked
  * for everyone, also for the first rule of a bucket. */
 bool default_retention_too_long(const RGWObjectLock& lock);
@@ -292,10 +299,18 @@ bool lowers_default_retention(const RGWObjectLock& cur,
  * retention, the operator may only raise the period or switch GOVERNANCE to
  * COMPLIANCE; nobody may lower or remove it or switch COMPLIANCE to
  * GOVERNANCE. A period above the limits (default_retention_too_long()) is
- * refused for everyone. */
+ * refused for everyone, and so is setting or raising it above `max_days`
+ * (rgw_nk_objlock_max_days, default 3650): a leaked operator key must not
+ * be able to plant a lock for decades. A rule that is not changed (the same
+ * period and mode again) is accepted even if it is longer. */
 const char* lock_config_change_refused(const RGWObjectLock& cur,
                                        const RGWObjectLock& next,
-                                       bool system_request);
+                                       bool system_request,
+                                       int max_days = max_default_days);
+
+/* Is the default retention of `lock` longer than `max_days` (the cluster's
+ * rgw_nk_objlock_max_days; Years count as 365 days)? */
+bool default_retention_exceeds(const RGWObjectLock& lock, int max_days);
 
 /* Is a retention ending at `until` within now + default retention (+ slack
  * for client clock skew)? True if `lock` has no default retention; see
@@ -307,19 +322,23 @@ bool retention_within_default(const RGWObjectLock& lock, ceph::real_time until,
  * bucket (x-amz-object-lock-* headers on PUT / COPY / CreateMultipartUpload,
  * PUT ?retention, or completing an upload that was created with such
  * headers), or nullptr if it may. `lock_enabled` / `lock`: the bucket's
- * object lock flag and configuration. System requests (the operator) may set
- * any retention. Otherwise:
- * - in an object lock bucket without a default retention, none: there is no
- *   N to cap it by, so any date would be a lock bomb; on NK clusters the
- *   operator creates object lock buckets and sets their rule right away;
- * - with a default retention of N, up to now + N (+ slack).
+ * object lock flag and configuration.
+ * - with a default retention of N, up to now + N (+ slack), for everyone,
+ *   system requests (the operator) included: NK's renewal extends locks to
+ *   at most now + N, and a leaked operator key must not plant longer locks;
+ * - in an object lock bucket without a default retention there is no N to
+ *   cap by: clients can't set any retention (any date would be a lock
+ *   bomb), system requests up to now + `max_days` (+ slack); on NK clusters
+ *   the operator creates object lock buckets and sets their rule right
+ *   away.
  * Buckets without object lock: nullptr, S3 refuses lock headers there. */
 const char* client_retention_refused(bool lock_enabled,
                                      const RGWObjectLock& lock,
                                      bool system_request,
                                      ceph::real_time until,
                                      ceph::real_time now,
-                                     ceph::timespan slack);
+                                     ceph::timespan slack,
+                                     int max_days = max_default_days);
 
 /* Why a client may not create a bucket with object lock enabled
  * (x-amz-bucket-object-lock-enabled: true), or nullptr. Only the operator
@@ -465,6 +484,114 @@ const char* bucket_chown_refused(bool obj_lock_enabled, bool admin_tool);
 const char* sys_bucket_instance_refused(bool has_bucket_instance,
                                         bool read_only_method,
                                         bool admin_tool);
+
+/* A request authenticated by a system user (s->system_request: NK's
+ * short-lived operator key, a multisite peer, a forwarded request; also with
+ * rgwx-uid, which only changes whose name it acts in) is checked once, after
+ * the bucket was loaded and before verify_permission() / execute()
+ * (rgw_process_authenticated()). Two allowlists, review 8085640514:
+ *
+ * 1. rgwx-* query parameters (they change what a system request does: the
+ *    version id / epoch it writes, the zone it copies from, the bucket
+ *    instance it addresses, ...):
+ *    - rgwx-uid: always (NK acts in the tenant's name with it);
+ *    - single site zone: nothing else. Nothing in Ceph sends the others to
+ *      a zone without peers (multisite data sync fetches objects in-process
+ *      with fetch_remote_obj(), it doesn't PUT them here);
+ *    - multisite zone, bucket without object lock: as upstream;
+ *    - multisite zone, object lock bucket: rgwx-zonegroup (requests
+ *      forwarded to the metadata master), and for GET / HEAD the read-side
+ *      sync parameters (bucket-instance, perm-check-uid, prepend-metadata,
+ *      stat, sync-manifest, sync-cloudtiered, skip-decrypt,
+ *      if-not-replicated-to). Never version-id, versioned-epoch,
+ *      source-zone, copy-if-newer, no-precondition-error or anything new.
+ * 2. Operations on an object lock bucket (it exists and has object lock
+ *    enabled): GET / HEAD / OPTIONS, and the operator's bucket settings NK
+ *    needs: PutObjectLockConfiguration (raise N, capped), PutBucketLifecycle
+ *    / DeleteBucketLifecycle (rules are checked, lock_lifecycle_refused()),
+ *    PutObjectRetention (extend only, capped) and DeleteBucket (upstream
+ *    refuses it unless the bucket is empty). Everything else is refused:
+ *    PUT / POST / COPY of objects, multipart, DELETE of objects or
+ *    versions, multi-object delete, ACLs, bucket policy, tags, legal hold,
+ *    replication, notifications, versioning, a CreateBucket of the existing
+ *    name, and any operation added upstream later. Tenants do these with
+ *    their own keys, where the bin applies.
+ *
+ * radosgw-admin (`admin_tool`) never goes through here. */
+struct SysRequestView {
+  bool lock_bucket = false;   /* the bucket exists and has object lock */
+  bool read_only = false;     /* GET / HEAD / OPTIONS */
+  RGWOpType op_type = RGW_OP_UNKNOWN;
+  bool multisite = false;     /* this zone syncs with other zones */
+  std::vector<std::string> params; /* rgwx-* query parameter names */
+};
+
+/* Why a system request is refused, or nullptr. `param` (if not nullptr)
+ * gets the rgwx-* parameter that was refused, if any. */
+const char* sys_request_refused(const SysRequestView& v, bool admin_tool,
+                                std::string* param = nullptr);
+
+/* A lifecycle rule as far as object lock buckets care. */
+struct LcRuleView {
+  bool current_expiration = false; /* Expiration Days / Date: expires the
+                                    * current version */
+  bool transition = false;         /* Transition / NoncurrentVersionTransition:
+                                    * rewrites versions to another storage
+                                    * class (or a cloud tier) */
+};
+
+/* Why a lifecycle configuration with these rules is refused for an object
+ * lock bucket, or nullptr. Clients can't set one at all
+ * (objlock_bin_lifecycle_allowed() in rgw_op.cc); the operator's (system)
+ * rules may only clean up the bin: NoncurrentVersionExpiration (a version
+ * locked by the bin isn't deleted before its lock runs out),
+ * ExpiredObjectDeleteMarker and AbortIncompleteMultipartUpload. A rule that
+ * expires current versions moves every file into the bin without anyone
+ * deleting it (a leaked operator key would empty the bucket N days later);
+ * transitions rewrite locked versions in place. */
+const char* lock_lifecycle_refused(const std::vector<LcRuleView>& rules,
+                                   bool admin_tool);
+
+/* Why a write of version `instance` (the bucket index instance it is
+ * linked as) in an object lock bucket is refused, or nullptr. This is the
+ * RADOS layer under every write (_do_write_meta(): PUT, COPY, POST,
+ * CompleteMultipart, whatever set the instance): a version that exists is
+ * never written again, its data and attributes stay what they are, unless
+ * - `inprocess_rewrite`: a lifecycle transition or a restore from a cloud
+ *   tier, which keep the version's attributes (flagged by the daemon's own
+ *   code, no request can set it), or
+ * - the bucket has no recycle bin (`bin_active` false: no default
+ *   retention) and the version is not locked (no retention running, no
+ *   legal hold).
+ * `exists`: the version's head object exists. "null" (an explicit null
+ * version id) is refused in object lock buckets: the null version lives in
+ * the key's head object. radosgw-admin may. */
+struct VersionWriteView {
+  bool lock_enabled = false;
+  bool bin_active = false;
+  std::string_view instance;
+  bool exists = false;
+  bool locked = false;  /* retention running or legal hold on */
+  bool inprocess_rewrite = false;
+};
+const char* version_rewrite_refused(const VersionWriteView& v, bool admin_tool);
+
+/* Is a version with this retention / legal hold (nullptr: none) locked at
+ * `now`? Any mode: GOVERNANCE too (a rewrite is not a governance bypass). */
+bool version_locked(const RGWObjectRetention* retention,
+                    const RGWObjectLegalHold* legal_hold, ceph::real_time now);
+
+/* Why a delete marker with an explicit version id (marker_version_id,
+ * set by multisite sync in-process; over the network only by rgwx-version-id,
+ * which sys_request_refused() refuses) is refused in an object lock bucket,
+ * or nullptr. A marker linked under the id of an existing version replaces
+ * that version's index entry and removes its head object (review
+ * 8085640514). `data_version_exists`: the id is a version with data (its
+ * index entry is not a delete marker, or its head object exists). "null" is
+ * refused. radosgw-admin may. */
+const char* marker_version_refused(bool lock_enabled,
+                                   std::string_view marker_version_id,
+                                   bool data_version_exists, bool admin_tool);
 
 /* Instances "" and "null" both name the null version. */
 bool same_instance(std::string_view a, std::string_view b);

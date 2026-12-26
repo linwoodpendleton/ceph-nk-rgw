@@ -4220,6 +4220,26 @@ static bool verify_object_lock_header_permission(const DoutPrefixProvider* dpp,
  */
 static constexpr auto objlock_bin_retention_slack = std::chrono::minutes(15);
 
+/* the longest default retention this cluster accepts (only the cluster root
+ * changes it: ceph config set ... rgw_nk_objlock_max_days). Read by name and
+ * not with get_val<int64_t>(): the option lives in libceph-common, and a
+ * radosgw running against a libceph-common without it (an image that only
+ * swapped the binary) must fall back to the built-in limit, not abort. A
+ * value that doesn't parse, or one outside [1, 36500], also means the
+ * built-in limit. */
+static int objlock_bin_max_days(const req_state* s)
+{
+  std::string v;
+  if (s->cct->_conf.get_val("rgw_nk_objlock_max_days", &v) == 0) {
+    std::string err;
+    const long long n = strict_strtoll(v.c_str(), 10, &err);
+    if (err.empty() && n >= 1 && n <= 36500) {
+      return static_cast<int>(n);
+    }
+  }
+  return rgw::objlock_bin::cluster_max_days;
+}
+
 /* is a client supplied retain-until date allowed in this bucket? */
 static bool objlock_bin_retention_allowed(const DoutPrefixProvider* dpp,
                                           req_state* s,
@@ -4231,7 +4251,8 @@ static bool objlock_bin_retention_allowed(const DoutPrefixProvider* dpp,
   const RGWBucketInfo& info = s->bucket->get_info();
   const char* why = rgw::objlock_bin::client_retention_refused(
       info.obj_lock_enabled(), info.obj_lock, s->system_request, until,
-      ceph::real_clock::now(), objlock_bin_retention_slack);
+      ceph::real_clock::now(), objlock_bin_retention_slack,
+      objlock_bin_max_days(s));
   if (!why) {
     return true;
   }
@@ -4265,7 +4286,8 @@ static bool objlock_bin_lock_config_refused(const DoutPrefixProvider* dpp,
     return false;
   }
   const char* why = rgw::objlock_bin::lock_config_change_refused(
-      s->bucket->get_info().obj_lock, next, s->system_request);
+      s->bucket->get_info().obj_lock, next, s->system_request,
+      objlock_bin_max_days(s));
   if (!why) {
     return false;
   }
@@ -6859,6 +6881,27 @@ void RGWPutLC::execute(optional_yield y)
   op_ret = config.rebuild(new_config);
   if (op_ret < 0)
     return;
+
+  /* object lock recycle bin: the operator's lifecycle rules of an object
+   * lock bucket may only clean up the bin (clients can't set any, see
+   * objlock_bin_lifecycle_allowed() above) */
+  if (s->bucket->get_info().obj_lock_enabled()) {
+    std::vector<rgw::objlock_bin::LcRuleView> views;
+    for (const auto& [id, rule] : new_config.get_rule_map()) {
+      rgw::objlock_bin::LcRuleView v;
+      v.current_expiration = !rule.get_expiration().empty();
+      v.transition = !rule.get_transitions().empty() ||
+                     !rule.get_noncur_transitions().empty();
+      views.push_back(v);
+    }
+    if (const char* why = rgw::objlock_bin::lock_lifecycle_refused(
+            views, rgw::objlock_bin::admin_tool())) {
+      s->err.message = why;
+      ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
+      op_ret = -EACCES;
+      return;
+    }
+  }
 
   if (s->cct->_conf->subsys.should_gather<ceph_subsys_rgw, 15>()) {
     XMLFormatter xf;
@@ -9568,6 +9611,13 @@ void RGWPutObjRetention::execute(optional_yield y)
     ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
     op_ret = -ERR_INVALID_REQUEST;
     return;
+  }
+  /* object lock recycle bin: the operator only extends retention (NK's
+   * renewal); a system request never shortens a lock or weakens its mode,
+   * not even a GOVERNANCE one with x-amz-bypass-governance-retention */
+  if (s->system_request) {
+    bypass_perm = false;
+    bypass_governance_mode = false;
   }
 
   RGWXMLDecoder::XMLParser parser;
