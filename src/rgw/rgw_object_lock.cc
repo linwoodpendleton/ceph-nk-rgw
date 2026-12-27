@@ -387,9 +387,25 @@ const char* admin_rest_refused(const AdminRestView& v, bool admin_tool)
   const bool get = (v.method == "GET");
   const auto& r = v.resource;
 
+  /* user info and metadata carry every secret key of a user (and OTP
+   * seeds): never for user, metadata only for multisite sync (review
+   * 8092888992 follow-up 1) */
+  if (get && r == "user") {
+    return "user information (with the user's secret keys) is not served "
+           "through the admin API; the cluster root uses radosgw-admin";
+  }
+  if (get && r == "metadata" && !v.multisite) {
+    return "metadata (with users' secret keys) is not served through the "
+           "admin API on a zone that is not part of a multisite "
+           "configuration; the cluster root uses radosgw-admin";
+  }
+  if (get && r == "metadata") {
+    return nullptr; /* multisite metadata sync */
+  }
+
   /* reads, any zone */
   if (get && (r == "info" || r == "usage" || r == "account" ||
-              r == "ratelimit" || r == "user" || r == "metadata")) {
+              r == "ratelimit")) {
     return nullptr;
   }
   if (get && r == "bucket") {
@@ -500,7 +516,6 @@ static bool sys_operator_op(RGWOpType t)
   switch (t) {
   case RGW_OP_PUT_BUCKET_OBJ_LOCK:
   case RGW_OP_PUT_LC:
-  case RGW_OP_DELETE_LC:
   case RGW_OP_PUT_OBJ_RETENTION:
   case RGW_OP_DELETE_BUCKET:
     return true;
@@ -599,21 +614,33 @@ const char* sys_request_refused(const SysRequestView& v, bool admin_tool,
     return "a system request may not carry this rgwx-* parameter for an "
         "object lock bucket";
   }
-  if (!v.lock_bucket || v.read_only || sys_operator_op(v.op_type)) {
+  if (!v.lock_bucket || v.read_only) {
     return nullptr;
   }
-  return "a system request may only read an object lock bucket or change "
-      "the operator's settings (object lock rule, lifecycle, retention "
-      "extension, removing it when empty)";
+  if (!sys_operator_op(v.op_type)) {
+    return "a system request may only read an object lock bucket or change "
+        "the operator's settings (object lock rule, lifecycle, retention "
+        "extension, removing it when empty)";
+  }
+  if (!v.acts_as_owner) {
+    return "a system request may only change an object lock bucket in its "
+        "owner's name (rgwx-uid must be the bucket's owner)";
+  }
+  return nullptr;
 }
 
 const char* lock_lifecycle_refused(const std::vector<LcRuleView>& rules,
-                                   bool admin_tool)
+                                   int max_days, bool admin_tool)
 {
   if (admin_tool) {
     return nullptr;
   }
+  bool empties_bin = false;
   for (const auto& r : rules) {
+    if (r.enabled && r.whole_bucket && !r.newer_noncurrent &&
+        r.noncurrent_days >= 1 && r.noncurrent_days <= max_days) {
+      empties_bin = true;
+    }
     if (r.current_expiration) {
       return "a lifecycle rule of an object lock bucket may not expire "
           "current versions (only NoncurrentVersionExpiration, "
@@ -623,6 +650,21 @@ const char* lock_lifecycle_refused(const std::vector<LcRuleView>& rules,
       return "a lifecycle rule of an object lock bucket may not transition "
           "versions to another storage class";
     }
+  }
+  if (!empties_bin) {
+    return "the lifecycle configuration of an object lock bucket must keep "
+        "an enabled rule for the whole bucket that expires noncurrent "
+        "versions (NoncurrentVersionExpiration within the cluster's "
+        "rgw_nk_objlock_max_days, without NewerNoncurrentVersions)";
+  }
+  return nullptr;
+}
+
+const char* lock_lifecycle_delete_refused(bool lock_enabled, bool admin_tool)
+{
+  if (lock_enabled && !admin_tool) {
+    return "the lifecycle configuration of an object lock bucket can't be "
+        "removed (it empties the recycle bin); the operator replaces it";
   }
   return nullptr;
 }

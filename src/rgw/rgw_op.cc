@@ -6928,10 +6928,16 @@ void RGWPutLC::execute(optional_yield y)
       v.current_expiration = !rule.get_expiration().empty();
       v.transition = !rule.get_transitions().empty() ||
                      !rule.get_noncur_transitions().empty();
+      v.enabled = rule.is_enabled();
+      v.whole_bucket = rule.get_prefix().empty() &&
+                       rule.get_filter().empty();
+      const auto& noncur = rule.get_noncur_expiration();
+      v.noncurrent_days = noncur.has_days() ? noncur.get_days() : 0;
+      v.newer_noncurrent = noncur.has_newer();
       views.push_back(v);
     }
     if (const char* why = rgw::objlock_bin::lock_lifecycle_refused(
-            views, rgw::objlock_bin::admin_tool())) {
+            views, objlock_bin_max_days(s), rgw::objlock_bin::admin_tool())) {
       s->err.message = why;
       ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
       op_ret = -EACCES;
@@ -6967,6 +6973,18 @@ void RGWDeleteLC::execute(optional_yield y)
   /* object lock recycle bin: checked here, not in verify_permission(),
    * where a failure is overridden for --admin users */
   if (!objlock_bin_lifecycle_allowed(this, s)) {
+    op_ret = -EACCES;
+    return;
+  }
+  /* nobody below the cluster root removes the lifecycle configuration of
+   * an object lock bucket, system requests included (review 8105949267);
+   * rgw_process refuses the system request before this, this is the second
+   * layer */
+  if (const char* why = rgw::objlock_bin::lock_lifecycle_delete_refused(
+          s->bucket && s->bucket->get_info().obj_lock_enabled(),
+          rgw::objlock_bin::admin_tool())) {
+    s->err.message = why;
+    ldpp_dout(this, 4) << "ERROR: " << s->err.message << dendl;
     op_ret = -EACCES;
     return;
   }

@@ -459,14 +459,23 @@ const char* period_post_refused(bool admin_tool);
  * list of reads. Upstream's caps checks still apply to what is allowed.
  *
  *   any zone:  GET /admin/info, /admin/usage, /admin/account,
- *              /admin/ratelimit, /admin/user (info, list, quota),
- *              /admin/bucket (info, stats, list, policy; not ?index, which
- *              checks and fixes the bucket index), /admin/metadata (list,
- *              get, myself)
+ *              /admin/ratelimit, /admin/bucket (info, stats, list, policy;
+ *              not ?index, which checks and fixes the bucket index)
  *   multisite: GET /admin/log, /admin/config, /admin/realm (and
- *   zones only /admin/realm/period), POST /admin/log (mdlog lock / unlock,
- *              notify); the sync endpoints peer zones call. A zone that is
- *              not part of a multisite configuration refuses them.
+ *   zones only /admin/realm/period), /admin/metadata (list, get, myself),
+ *              POST /admin/log (mdlog lock / unlock, notify); the sync
+ *              endpoints peer zones call. A zone that is not part of a
+ *              multisite configuration refuses them.
+ *
+ * Never, on any zone: GET /admin/user (info, list, quota). Its answer, and
+ * the answer of GET /admin/metadata/user?key= (or ?myself, which reads the
+ * user a system request names with rgwx-uid), carries every S3 / Swift
+ * secret key of the user (review 8092888992 follow-up 1): a short-lived
+ * operator key read the tenants' keys, which stay valid after the operator
+ * user is removed. GET /admin/metadata/otp carries TOTP seeds. Nothing is
+ * stripped from the answers; the reads are refused (NK reads users with
+ * radosgw-admin). Metadata sync of a multisite zone needs the metadata
+ * reads, and its peers' system keys already hold the same metadata.
  *
  * Everything else (every PUT / POST / DELETE: user create / modify / rm,
  * keys, caps, quota, link / unlink, bucket rm, ?object, ?sync, ratelimit
@@ -526,9 +535,13 @@ const char* sys_bucket_instance_refused(bool has_bucket_instance,
  * 2. Operations on an object lock bucket (it exists and has object lock
  *    enabled): GET / HEAD / OPTIONS, and the operator's bucket settings NK
  *    needs: PutObjectLockConfiguration (raise N, capped), PutBucketLifecycle
- *    / DeleteBucketLifecycle (rules are checked, lock_lifecycle_refused()),
- *    PutObjectRetention (extend only, capped) and DeleteBucket (upstream
- *    refuses it unless the bucket is empty). Everything else is refused:
+ *    (rules are checked, lock_lifecycle_refused()), PutObjectRetention
+ *    (extend only, capped) and DeleteBucket (upstream refuses it unless the
+ *    bucket is empty), and only in the owner's name: the request must carry
+ *    rgwx-uid and it must name the bucket's owner (`acts_as_owner`; review
+ *    8105949267: a leaked operator key acted as any rgwx-uid on any lock
+ *    bucket). DeleteBucketLifecycle is refused (the bin would never be
+ *    emptied; lock_lifecycle_delete_refused()). Everything else is refused:
  *    PUT / POST / COPY of objects, multipart, DELETE of objects or
  *    versions, multi-object delete, ACLs, bucket policy, tags, legal hold,
  *    replication, notifications, versioning, a CreateBucket of the existing
@@ -557,6 +570,8 @@ struct SysRequestView {
   RGWOpType op_type = RGW_OP_UNKNOWN;
   bool multisite = false;     /* this zone syncs with other zones */
   std::vector<std::string> params; /* rgwx-* query parameter names */
+  bool acts_as_owner = false; /* the request carries rgwx-uid and it names
+                               * the owner of the (object lock) bucket */
 };
 
 /* Why a system request is refused, or nullptr. `param` (if not nullptr)
@@ -579,6 +594,13 @@ struct LcRuleView {
   bool transition = false;         /* Transition / NoncurrentVersionTransition:
                                     * rewrites versions to another storage
                                     * class (or a cloud tier) */
+  bool enabled = false;            /* Status Enabled */
+  bool whole_bucket = false;       /* no filter: no prefix, tags, flags or
+                                    * size conditions */
+  int noncurrent_days = 0;         /* NoncurrentVersionExpiration
+                                    * NoncurrentDays (0 = none) */
+  bool newer_noncurrent = false;   /* NewerNoncurrentVersions: keeps that
+                                    * many noncurrent versions forever */
 };
 
 /* Why a lifecycle configuration with these rules is refused for an object
@@ -589,9 +611,24 @@ struct LcRuleView {
  * ExpiredObjectDeleteMarker and AbortIncompleteMultipartUpload. A rule that
  * expires current versions moves every file into the bin without anyone
  * deleting it (a leaked operator key would empty the bucket N days later);
- * transitions rewrite locked versions in place. */
+ * transitions rewrite locked versions in place.
+ *
+ * And the configuration must keep the rule that empties the bin (review
+ * 8105949267: removing it is refused, lock_lifecycle_delete_refused()): at
+ * least one enabled rule for the whole bucket with NoncurrentVersionExpiration
+ * of 1..`max_days` days (`max_days` = rgw_nk_objlock_max_days, the cap of N)
+ * and without NewerNoncurrentVersions. Otherwise replacing the rules with a
+ * disabled one, one for a prefix nobody uses, or one of 100 years would do
+ * what the refused DELETE does: the bin is never emptied and fills the
+ * tenant's quota. */
 const char* lock_lifecycle_refused(const std::vector<LcRuleView>& rules,
-                                   bool admin_tool);
+                                   int max_days, bool admin_tool);
+
+/* Why DeleteBucketLifecycle of a bucket is refused, or nullptr: in an object
+ * lock bucket nobody below the cluster root removes the lifecycle
+ * configuration (tenants, --admin users and system keys alike); the operator
+ * replaces it with PutBucketLifecycle (lock_lifecycle_refused()). */
+const char* lock_lifecycle_delete_refused(bool lock_enabled, bool admin_tool);
 
 /* Why a write of version `instance` (the bucket index instance it is
  * linked as) in an object lock bucket is refused, or nullptr. This is the

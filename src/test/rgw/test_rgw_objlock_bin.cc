@@ -286,11 +286,18 @@ TEST(ObjlockBin, AdminRestAllowlist)
     return bin::admin_rest_refused(v, admin_tool) != nullptr;
   };
   // the reads, any zone
-  for (auto r : {"info", "usage", "account", "ratelimit", "user", "bucket",
-                 "metadata"}) {
+  for (auto r : {"info", "usage", "account", "ratelimit", "bucket"}) {
     EXPECT_FALSE(refused(r, "GET")) << r;
     EXPECT_FALSE(refused(r, "GET", false, true)) << r;
   }
+  // review 8092888992 follow-up 1: user info carries the user's secret keys
+  // (never); metadata too (multisite metadata sync only)
+  EXPECT_TRUE(refused("user", "GET"));
+  EXPECT_TRUE(refused("user", "GET", false, true));
+  EXPECT_TRUE(refused("metadata", "GET"));
+  EXPECT_FALSE(refused("metadata", "GET", false, true));
+  EXPECT_FALSE(refused("user", "GET", false, false, true));
+  EXPECT_FALSE(refused("metadata", "GET", false, false, true));
   // GET /admin/bucket?index (check, fix) is not a read
   EXPECT_TRUE(refused("bucket", "GET", true));
   EXPECT_TRUE(refused("bucket", "GET", true, true));
@@ -653,7 +660,8 @@ TEST(ObjlockBin, OperatorRaiseCappedByClusterSetting)
 
 static bin::SysRequestView sysreq(bool lock, bool read_only, RGWOpType t,
                                   bool multisite,
-                                  std::vector<std::string> params = {})
+                                  std::vector<std::string> params = {},
+                                  bool owner = true)
 {
   bin::SysRequestView v;
   v.lock_bucket = lock;
@@ -661,6 +669,7 @@ static bin::SysRequestView sysreq(bool lock, bool read_only, RGWOpType t,
   v.op_type = t;
   v.multisite = multisite;
   v.params = std::move(params);
+  v.acts_as_owner = owner;
   return v;
 }
 
@@ -739,12 +748,23 @@ TEST(ObjlockBin, SysRequestOpsOnLockBucket)
     EXPECT_EQ(nullptr, bin::sys_request_refused(
         sysreq(true, true, t, false, {"rgwx-uid"}), false));
   }
-  // the operator's settings
-  for (auto t : {RGW_OP_PUT_BUCKET_OBJ_LOCK, RGW_OP_PUT_LC, RGW_OP_DELETE_LC,
+  // the operator's settings (in the owner's name, see
+  // SysRequestLockBucketOwnerOnly)
+  for (auto t : {RGW_OP_PUT_BUCKET_OBJ_LOCK, RGW_OP_PUT_LC,
                  RGW_OP_PUT_OBJ_RETENTION, RGW_OP_DELETE_BUCKET}) {
     EXPECT_EQ(nullptr, bin::sys_request_refused(
         sysreq(true, false, t, false, {"rgwx-uid"}), false));
   }
+  // review 8105949267: removing the lifecycle configuration is not one of
+  // them, not even in the owner's name
+  EXPECT_NE(nullptr, bin::sys_request_refused(
+      sysreq(true, false, RGW_OP_DELETE_LC, false, {"rgwx-uid"}), false));
+  EXPECT_NE(nullptr, bin::sys_request_refused(
+      sysreq(true, false, RGW_OP_DELETE_LC, true, {"rgwx-uid"}), false));
+  // buckets without object lock: as upstream
+  EXPECT_EQ(nullptr, bin::sys_request_refused(
+      sysreq(false, false, RGW_OP_DELETE_LC, false, {"rgwx-uid"}, false),
+      false));
   // everything else, even without any rgwx-* parameter
   for (auto t : {RGW_OP_PUT_OBJ, RGW_OP_POST_OBJ, RGW_OP_COPY_OBJ,
                  RGW_OP_INIT_MULTIPART, RGW_OP_COMPLETE_MULTIPART,
@@ -771,18 +791,119 @@ TEST(ObjlockBin, SysRequestOpsOnLockBucket)
       sysreq(true, false, RGW_OP_PUT_OBJ, false), true));
 }
 
+/* NK's keep rule: enabled, whole bucket, NoncurrentVersionExpiration */
+static bin::LcRuleView bin_rule(int days)
+{
+  bin::LcRuleView v;
+  v.enabled = true;
+  v.whole_bucket = true;
+  v.noncurrent_days = days;
+  return v;
+}
+
 TEST(ObjlockBin, LockLifecycleOnlyCleansTheBin)
 {
-  EXPECT_EQ(nullptr, bin::lock_lifecycle_refused({}, false));
-  bin::LcRuleView noncur; // NoncurrentVersionExpiration, delete markers, mpu
-  EXPECT_EQ(nullptr, bin::lock_lifecycle_refused({noncur, noncur}, false));
-  bin::LcRuleView cur;
+  const auto keep = bin_rule(30);
+  bin::LcRuleView other; // delete markers, mpu, a prefix of noncurrent
+  EXPECT_EQ(nullptr, bin::lock_lifecycle_refused({keep}, 3650, false));
+  EXPECT_EQ(nullptr, bin::lock_lifecycle_refused({other, keep, other}, 3650,
+                                                 false));
+  bin::LcRuleView cur = keep;
   cur.current_expiration = true;
-  EXPECT_NE(nullptr, bin::lock_lifecycle_refused({noncur, cur}, false));
-  bin::LcRuleView tr;
+  EXPECT_NE(nullptr, bin::lock_lifecycle_refused({keep, cur}, 3650, false));
+  EXPECT_NE(nullptr, bin::lock_lifecycle_refused({cur}, 3650, false));
+  bin::LcRuleView tr = keep;
   tr.transition = true;
-  EXPECT_NE(nullptr, bin::lock_lifecycle_refused({tr}, false));
-  EXPECT_EQ(nullptr, bin::lock_lifecycle_refused({cur, tr}, true));
+  EXPECT_NE(nullptr, bin::lock_lifecycle_refused({keep, tr}, 3650, false));
+  EXPECT_EQ(nullptr, bin::lock_lifecycle_refused({cur, tr}, 3650, true));
+}
+
+// review 8105949267: the rule that empties the bin can't be removed, not by
+// DELETE and not by a PUT that drops, disables, narrows or stretches it
+TEST(ObjlockBin, LockLifecycleKeepsTheBinRule)
+{
+  bin::LcRuleView other; // ExpiredObjectDeleteMarker / AbortIncomplete...
+  EXPECT_NE(nullptr, bin::lock_lifecycle_refused({}, 3650, false));
+  EXPECT_NE(nullptr, bin::lock_lifecycle_refused({other}, 3650, false));
+  auto off = bin_rule(30);
+  off.enabled = false;
+  EXPECT_NE(nullptr, bin::lock_lifecycle_refused({off}, 3650, false));
+  auto prefix = bin_rule(30);
+  prefix.whole_bucket = false;
+  EXPECT_NE(nullptr, bin::lock_lifecycle_refused({prefix}, 3650, false));
+  auto newer = bin_rule(30);
+  newer.newer_noncurrent = true;
+  EXPECT_NE(nullptr, bin::lock_lifecycle_refused({newer}, 3650, false));
+  EXPECT_NE(nullptr, bin::lock_lifecycle_refused({bin_rule(0)}, 3650, false));
+  EXPECT_NE(nullptr, bin::lock_lifecycle_refused({bin_rule(-1)}, 3650, false));
+  // within the cluster's cap of N
+  EXPECT_EQ(nullptr, bin::lock_lifecycle_refused({bin_rule(1)}, 3650, false));
+  EXPECT_EQ(nullptr, bin::lock_lifecycle_refused({bin_rule(3650)}, 3650,
+                                                 false));
+  EXPECT_NE(nullptr, bin::lock_lifecycle_refused({bin_rule(3651)}, 3650,
+                                                 false));
+  EXPECT_NE(nullptr, bin::lock_lifecycle_refused({bin_rule(36500)}, 3650,
+                                                 false));
+  EXPECT_EQ(nullptr, bin::lock_lifecycle_refused({bin_rule(36500)}, 36500,
+                                                 false));
+  // one good rule is enough next to the others
+  EXPECT_EQ(nullptr, bin::lock_lifecycle_refused({off, prefix, bin_rule(7)},
+                                                 3650, false));
+  // radosgw-admin
+  EXPECT_EQ(nullptr, bin::lock_lifecycle_refused({}, 3650, true));
+  EXPECT_EQ(nullptr, bin::lock_lifecycle_refused({off}, 3650, true));
+
+  // DeleteBucketLifecycle: refused for every key below the cluster root
+  EXPECT_NE(nullptr, bin::lock_lifecycle_delete_refused(true, false));
+  EXPECT_EQ(nullptr, bin::lock_lifecycle_delete_refused(false, false));
+  EXPECT_EQ(nullptr, bin::lock_lifecycle_delete_refused(true, true));
+}
+
+// review 8105949267: a system request changes an object lock bucket only in
+// the name of its owner (rgwx-uid = the bucket's owner)
+TEST(ObjlockBin, SysRequestLockBucketOwnerOnly)
+{
+  for (auto t : {RGW_OP_PUT_BUCKET_OBJ_LOCK, RGW_OP_PUT_LC,
+                 RGW_OP_PUT_OBJ_RETENTION, RGW_OP_DELETE_BUCKET}) {
+    for (bool multisite : {false, true}) {
+      // rgwx-uid names the owner
+      EXPECT_EQ(nullptr, bin::sys_request_refused(
+          sysreq(true, false, t, multisite, {"rgwx-uid"}, true), false)) << t;
+      // rgwx-uid names someone else
+      EXPECT_NE(nullptr, bin::sys_request_refused(
+          sysreq(true, false, t, multisite, {"rgwx-uid"}, false), false))
+          << t;
+      // no rgwx-uid: the system user acts as itself
+      EXPECT_NE(nullptr, bin::sys_request_refused(
+          sysreq(true, false, t, multisite, {}, false), false)) << t;
+      // radosgw-admin
+      EXPECT_EQ(nullptr, bin::sys_request_refused(
+          sysreq(true, false, t, multisite, {}, false), true)) << t;
+    }
+    // buckets without object lock (or new ones): unchanged
+    EXPECT_EQ(nullptr, bin::sys_request_refused(
+        sysreq(false, false, t, false, {"rgwx-uid"}, false), false)) << t;
+    EXPECT_EQ(nullptr, bin::sys_request_refused(
+        sysreq(false, false, t, false, {}, false), false)) << t;
+  }
+  // reads of an object lock bucket: anyone's name
+  for (auto t : {RGW_OP_GET_OBJ, RGW_OP_LIST_BUCKET, RGW_OP_GET_LC,
+                 RGW_OP_GET_BUCKET_OBJ_LOCK}) {
+    EXPECT_EQ(nullptr, bin::sys_request_refused(
+        sysreq(true, true, t, false, {"rgwx-uid"}, false), false)) << t;
+    EXPECT_EQ(nullptr, bin::sys_request_refused(
+        sysreq(true, true, t, false, {}, false), false)) << t;
+  }
+  // CreateBucket of a new bucket (not a lock bucket yet): unchanged
+  EXPECT_EQ(nullptr, bin::sys_request_refused(
+      sysreq(false, false, RGW_OP_CREATE_BUCKET, false, {"rgwx-uid"}, false),
+      false));
+  // the other refusals win over the owner check
+  EXPECT_NE(nullptr, bin::sys_request_refused(
+      sysreq(true, false, RGW_OP_PUT_OBJ, false, {"rgwx-uid"}, true), false));
+  EXPECT_NE(nullptr, bin::sys_request_refused(
+      sysreq(true, false, RGW_OP_PUT_LC, false,
+             {"rgwx-uid", "rgwx-version-id"}, true), false));
 }
 
 // review 8085640514 #2: the RADOS layer never writes an existing version of

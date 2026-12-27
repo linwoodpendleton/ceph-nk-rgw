@@ -47,15 +47,24 @@ list gets 403 AccessDenied with the reason in `Message`:
 | any | `GET /admin/usage` |
 | any | `GET /admin/account` |
 | any | `GET /admin/ratelimit` |
-| any | `GET /admin/user` (info, `?list`, `?quota`) |
 | any | `GET /admin/bucket` (info, stats, list, `?policy`); **not** `?index` (check / fix) |
-| any | `GET /admin/metadata` (list, `?key=`, `?myself`) |
+| multisite only | `GET /admin/metadata` (list, `?key=`, `?myself`) |
 | multisite only | `GET /admin/log`, `GET /admin/config`, `GET /admin/realm`, `GET /admin/realm/period` |
 | multisite only | `POST /admin/log` (mdlog lock / unlock, notify) |
 
 "Multisite" = the zone has a connection to another zone in its zonegroup or
 to another zonegroup in its period. NK clusters are single site, so the sync
 endpoints are refused there.
+
+`GET /admin/user` (info, `?list`, `?quota`) is refused on every zone, and
+`GET /admin/metadata` on single site zones (review 8092888992 follow-up 1):
+their answers carry every S3 / Swift secret key of a user (`?myself` reads
+the user a system request names with `rgwx-uid`), and the metadata `otp`
+section carries TOTP seeds. A short-lived operator key could read the
+tenants' long-lived keys, which stay valid after the operator user is
+removed. The reads are refused rather than filtered (nothing to miss in a
+dump). Multisite metadata sync needs the metadata reads; a peer zone's
+system key holds the same metadata anyway.
 
 Everything else is refused, for every key: every PUT / POST / DELETE (user
 create / modify / rm, keys, subusers, caps, quota, link / unlink, bucket rm,
@@ -67,8 +76,9 @@ NodeKeeper makes no admin REST calls: it manages users, keys, quota and
 stats with `radosgw-admin` and uses S3 (a short-lived system user with
 `rgwx-uid`, see below) for lock buckets, object lock and lifecycle. Tools that write through the
 admin REST API (e.g. the mgr dashboard's RGW user / bucket management) stop
-working; their read views keep working. A multisite secondary that forwards
-admin writes to its master is not supported.
+working, and so do its RGW user views (user info is not served); its bucket
+views keep working. A multisite secondary that forwards admin writes to its
+master is not supported.
 
 Second layer (in case a path bypasses the entry point):
 
@@ -110,13 +120,15 @@ fetches objects and creates delete markers in-process
 
 What a system request may do to an **object lock bucket** (it exists and has
 object lock enabled), on any zone: GET / HEAD / OPTIONS, and the operator
-settings NK needs:
+settings NK needs, **only in the owner's name**: the request carries
+`rgwx-uid` and it names the bucket's owner (review 8105949267; a system
+request without `rgwx-uid`, or acting as another user, is refused):
 
 | Operation | Limits |
 |---|---|
 | PutObjectLockConfiguration | raise N only; never lower / remove / weaken; capped by `rgw_nk_objlock_max_days` (default 3650; unchanged rule accepted) |
-| PutBucketLifecycle | rules may only clean the bin: NoncurrentVersionExpiration, ExpiredObjectDeleteMarker, AbortIncompleteMultipartUpload; no current-version Expiration, no transitions |
-| DeleteBucketLifecycle | yes |
+| PutBucketLifecycle | rules may only clean the bin: NoncurrentVersionExpiration, ExpiredObjectDeleteMarker, AbortIncompleteMultipartUpload; no current-version Expiration, no transitions; and the configuration must keep the rule that empties the bin: enabled, whole bucket (no filter), NoncurrentVersionExpiration of 1..`rgw_nk_objlock_max_days` days, no NewerNoncurrentVersions |
+| DeleteBucketLifecycle | **no** (for every key below the cluster root: the bin would never be emptied; review 8105949267) |
 | PutObjectRetention | extend only (no governance bypass for system requests); within now + N (+15 min) |
 | DeleteBucket | upstream refuses it unless the bucket is empty (NK's rollback of a failed create) |
 
@@ -188,7 +200,7 @@ What NK does on a lock bucket:
 |---|---|
 | create a tenant's lock bucket with a default rule | S3 as operator: PUT bucket with `x-amz-bucket-object-lock-enabled` + PUT `?object-lock` (system key + `rgwx-uid=<tenant>`) |
 | raise N | S3 as operator: PUT `?object-lock` |
-| set / remove the keep-period lifecycle rule | S3 as operator: PUT / DELETE `?lifecycle` (tenants are refused) |
+| set the keep-period lifecycle rule | S3 as operator in the tenant's name: PUT `?lifecycle` (tenants are refused; nobody removes it, the keep period is at most `rgw_nk_objlock_max_days`) |
 | extend retention (s3guard renewal, off by default) | S3 with the **tenant's** key: PUT `?retention&versionId` (within now + N) |
 | users, keys, quota, stats, bucket stats, purge on bucket removal | `radosgw-admin` (no S3 key) |
 
@@ -208,12 +220,15 @@ database, not on the master, not on nodes):
    nk-op-<random>`; on the next start NK removes any leftover `nk-op-*`
    user;
 4. if the key leaks during its lifetime anyway, the allowlists above apply:
-   it can read, create new lock buckets, raise N up to the cluster cap,
-   extend locks within N and set bin-cleaning lifecycle rules. It cannot
-   delete, shorten, unlock, rewrite or hide locked data, write data into a
-   lock bucket, plant a lock longer than `rgw_nk_objlock_max_days`, turn
-   object lock on for an existing bucket, or leave IAM roles, policies,
-   users, OIDC providers, topics or STS credentials behind.
+   it can read buckets and objects, create new lock buckets, and, in the
+   bucket owner's name only, raise N up to the cluster cap, extend locks
+   within N and replace the bin-cleaning lifecycle rules (the rule that
+   empties the bin stays, within the cap). It cannot delete, shorten,
+   unlock, rewrite or hide locked data, write data into a lock bucket,
+   plant a lock longer than `rgw_nk_objlock_max_days`, turn object lock on
+   for an existing bucket, remove a lock bucket's lifecycle configuration,
+   read users' secret keys through the admin API, or leave IAM roles,
+   policies, users, OIDC providers, topics or STS credentials behind.
 
 ## Build / tests
 

@@ -194,6 +194,16 @@ static int nk_sys_request_gate(RGWOp* op, req_state* s,
   for (const auto& [name, val] : s->info.args.get_sys_params()) {
     v.params.push_back(name);
   }
+  /* writes to an object lock bucket only in its owner's name (review
+   * 8105949267): rgwx-uid names the bucket's owner. SysReqApplier already
+   * loaded that user (or account) when it authenticated the request. */
+  if (v.lock_bucket) {
+    bool has_uid = false;
+    const std::string uid =
+        s->info.args.sys_get(RGW_SYS_PARAM_PREFIX "uid", &has_uid);
+    v.acts_as_owner = has_uid && !uid.empty() &&
+                      parse_owner(uid) == s->bucket->get_info().owner;
+  }
   std::string param;
   const char* why = rgw::objlock_bin::sys_request_refused(
       v, rgw::objlock_bin::admin_tool(), &param);
