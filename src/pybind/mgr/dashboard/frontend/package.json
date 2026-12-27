@@ -54,7 +54,7 @@
     "@carbon/icons": "11.63.0",
     "@carbon/styles": "1.83.0",
     "@carbon/charts-angular": "1.23.9",
-    "@ibm/plex": "6.4.0",
+    "@ibm/plex": "6.4.1",
     "@ng-bootstrap/ng-bootstrap": "17.0.1",
     "@ngx-formly/bootstrap": "6.1.1",
     "@ngx-formly/core": "6.1.1",
